@@ -104,7 +104,7 @@ jobs:
       apps: ${{ steps.filter.outputs.apps }}
       features: ${{ steps.features.outputs.features }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # The feature matrix's rows, from the one list pre-push uses too (scripts/feature-matrix.txt).
       - id: features
@@ -113,7 +113,7 @@ jobs:
           echo "features=$(jq -Rsc '[split("\n")[] | select(length > 0 and (startswith("#") | not)) | if . == "\"\"" then "" else . end]' scripts/feature-matrix.txt)" >> "$GITHUB_OUTPUT"
 
       - id: filter
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@v4
         with:
           filters: |
             # `src` is the docs-only escape hatch (issue #113). True when
@@ -144,6 +144,8 @@ jobs:
               - 'wasm-smoke/**'
               # The feature matrix's rows (also read by pre-push).
               - 'scripts/feature-matrix.txt'
+              # The boards' build tests (a CI suite; pre-push runs it with PREPUSH_FULL=1).
+              - 'scripts/boards-build-tests.sh'
             # Tier A+B is the only job that reads the recordings, so a
             # change to one runs that job and not `src`'s others
             # (feature matrix, ffi, cross, bindings), none of which
@@ -161,6 +163,7 @@ jobs:
               - 'apps/skimmer/core/**'
               - 'apps/skimmer/cli/**'
               - 'apps/serve/**'
+              - 'apps/portable/**'
             # `hosttest/mfsk-app-shared` compiles modules out of
             # `embedded-poc/mfsk-app-shared/src/` and runs in the `ffi`
             # job. Neither path was in `src`, so a change to either
@@ -272,7 +275,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Rust (stable, with rustfmt + clippy)
         uses: dtolnay/rust-toolchain@1.100.0
@@ -318,7 +321,7 @@ jobs:
       # `internal-testing` (issue #203) is added alongside `full` here
       # and in every `cargo test` invocation below because `--all-targets`
       # compiles `mfsk-core/tests/*.rs`, and some of those integration
-      # tests (`fst4_sweep.rs`, `ft4_sweep.rs`, `fst4_wsjtx_samples.rs`)
+      # tests (`fst4_wsjtx_samples.rs` and others)
       # call `core::pipeline` diagnostics that are `pub(crate)` on the
       # default feature set. Deliberately NOT added to the `cargo doc`
       # / `cargo publish` steps further down — those must keep building
@@ -437,6 +440,12 @@ jobs:
             kind: cells-flow
             changes_key: tier_ab
             push_only: false
+          # The library's tests under the boards' build (`fixed-point` + `old-s3-flow`, the no-rustfft driver, `hash-table-small`):
+          # one list, scripts/boards-build-tests.sh. Until issue #782 (2026-12-07) only the pre-push hook ran them; the hook is light now.
+          - name: the boards' build — fixed-point, old-s3-flow
+            kind: boards
+            changes_key: tier_ab
+            push_only: false
           - name: tier C — q65 sweeps
             kind: ignored-integration
             globs: "q65_*"
@@ -475,7 +484,7 @@ jobs:
             changes_key: catchall
             push_only: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Gate (paths-filter + main-push + tier override)
         id: gate
@@ -604,7 +613,15 @@ jobs:
               # `cells-flow` is additive: the WHOLE suite, not the tests that were re-gated for it. Every test that passes under `full` must pass beside
               # the cells flows, and the cells flows' own tests (and T1 whole: the faithful pipeline is the host's there) run on top. A reviewer found
               # (2026-12-01) that a selected list had let a public 8 kHz entry change under the feature.
-              cargo nextest run -p mfsk-core --features full,cells-flow,internal-testing --release --no-fail-fast
+              # With `cells-ap` (implies `cells-flow`; 2026-12-03): the AP rung's tests (`cells_ap`) are in it too.
+              cargo nextest run -p mfsk-core --features full,cells-ap,internal-testing --release --no-fail-fast
+              # The FT4 cells flow at 8 kHz on mfsk-core's own FFT (`engine::fft::BuiltinPlanner*`), as an app without an FFT library
+              # runs it: built only without `fft-rustfft`, so it is not in the suite above.
+              cargo test -p mfsk-core --release --no-default-features --features std,ft4,ft8,cells-flow,fft-extern,internal-testing \
+                --test ft4_cells_8k_builtin_fft
+              ;;
+            boards)
+              bash scripts/boards-build-tests.sh
               ;;
             ignored-integration|catchall)
               test_args=""
@@ -643,10 +660,12 @@ jobs:
       matrix:
         features: ${{ fromJSON(needs.changes.outputs.features) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Rust (pinned, rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: armv7a-none-eabihf
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -658,6 +677,15 @@ jobs:
           else
             cargo build -p mfsk-core --no-default-features --features "${{ matrix.features }}" --release
           fi
+
+      # The `alloc` rows are the no_std ones. On the host a dependency that links `std` (0.10.1's `q65`
+      # enabled `fft-rustfft`, so rustfft) still builds, because the host sysroot has `std`; a bare-metal
+      # target has none, so it fails there. armv7a-none-eabihf: Cortex-A, the target of the Q65 app in
+      # icap-sdk, which carried a patch against 0.10.1 for this (docs/reference/EMBEDDED.md, "A loadable
+      # app"). All 19 rows built on 2026-12-03.
+      - name: Build no_std rows for a bare-metal target (armv7a-none-eabihf)
+        if: startsWith(matrix.features, 'alloc')
+        run: cargo build -p mfsk-core --no-default-features --features "${{ matrix.features }}" --release --target armv7a-none-eabihf
 
   # ───────────────────────────────────────────────────────────────
   # mfsk-ffi: cdylib build + Rust-level ABI tests + the C++ driver
@@ -696,7 +724,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Rust (pinned, rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@1.100.0
@@ -730,7 +758,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Rust (pinned, rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@1.100.0
@@ -761,6 +789,12 @@ jobs:
       # (hash table, checkpoints). Reads `qso3_busy.wav`, so it needs the corpus as the job's other tests do.
       - name: cargo test -p mfsk-serve
         run: cargo test -p mfsk-serve --release
+
+      # `mfsk-portable` (`apps/portable`): the Zero 2 W's app on the host. Its closed-loop QSO, the noise-only precision guard,
+      # the stalled-display and the HTTP account-gate tests are the only place those run; they decode for real, hence `--release`.
+      # Reads vendored slots from `embedded-poc/assets`, so it needs the corpus too.
+      - name: cargo test -p mfsk-portable
+        run: cargo test -p mfsk-portable --release
 
       - name: Build mfsk-ffi
         if: needs.changes.outputs.bindings == 'true'
@@ -839,7 +873,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
           targets: x86_64-pc-windows-gnu, aarch64-linux-android
@@ -856,7 +890,7 @@ jobs:
       # linked with. And the .debs are cached, so only a version bump
       # in the runner image's package lists reaches the network.
       - name: Restore the MinGW packages
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/apt-mingw
           key: apt-mingw-win32-${{ runner.os }}-noble-v1
@@ -969,10 +1003,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -1018,7 +1052,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Rust (stable, with the iOS target)
         uses: dtolnay/rust-toolchain@1.100.0
@@ -1057,7 +1091,7 @@ jobs:
     env:
       RUSTDOCFLAGS: -D warnings
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Rust (pinned, rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@1.100.0
@@ -1106,7 +1140,7 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: 1.93.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Rust (pinned to the declared MSRV)
         uses: dtolnay/rust-toolchain@1.93.0
@@ -1147,14 +1181,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: wasm-smoke
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: '22'
 
@@ -1174,7 +1208,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Rust (pinned, rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@1.100.0

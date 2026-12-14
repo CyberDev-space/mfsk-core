@@ -45,6 +45,19 @@
 //! Same FFT trait, same compute path on host (rustfft) and on target
 //! (esp-dsp) — sensitivity sweeps run on host and the result transfers
 //! directly to hardware.
+//!
+//! # What this driver is not: the simplified strategy
+//!
+//! It is the cheap strategy, like `Ft8Strategy::SicRounds`, and not `SicEarly` (see `docs/notes/FT8_REAL_VS_JT9.md`, #722):
+//!
+//! - **No subtraction at all in the embedded variant** (no `fft-rustfft`). The host variant (`decode_block_multipass`, `fft-rustfft`) subtracts a decode,
+//!   a re-found message included, before it drops it, but it never re-subtracts with a refined DT between rounds, which `jt9` and `SicEarly` do.
+//!   (An earlier wording blamed the embedded driver's budget for a missing duplicate subtraction; there is none to budget.)
+//! - **A lean candidate list.** The embedded driver asks for 30 candidates, where host configurations ask for 60-200 and more. `coarse_sync` dedupes on
+//!   `sync8.f90`'s integer-lag DT only for a list of `FAITHFUL_DEDUPE_MIN_CAND` (60) or more; the cap of 30 keeps the interpolated-DT rule, because the
+//!   faithful rule's extra near-duplicates pushed `OH3NIV ZS6S -03` out of `qso1.wav` (`ft8_decode_block_real_qso`, 4 of 5 became 3 of 5).
+//!
+//! Its pins follow that (the full-parity floor on `qso3_busy.wav` is 20 messages; `SicEarly` finds 21).
 
 // ── Submodule layout (`docs/CLEANUP_2026_05.md` ε) ──────────────────────────
 //
@@ -58,7 +71,7 @@
 // the tree is stage-shaped (spectrogram → coarse_sync →
 // fill_symbol_spectra → per-candidate processing). The parent file
 // owns only module declarations + re-exports + tests.
-#[cfg(feature = "cells-flow")]
+#[cfg(feature = "cells-ap")]
 mod ap_context;
 pub(crate) mod band_bb;
 mod cd0_fir;
@@ -74,12 +87,13 @@ mod coarse_lib;
 mod ft8dec_sic;
 #[cfg(feature = "cells-flow")]
 mod pre_bp_gate;
-#[cfg(feature = "cells-flow")]
-pub use ap_context::{ApContext, ApLock, ApStage};
+#[cfg(feature = "cells-ap")]
+pub use ap_context::{ApContext, ApLock, ApStage, UnknownApStage};
 #[cfg(feature = "cells-flow")]
 pub use cells_flow::{
-    CELLS_D_MIN_SCORE, CellTables, CellsWorker, Found, Grid, OsdAttempt, SnrBaseline,
-    SnrBaselineAccum, decode_block_cells, rank_osd_attempts,
+    CELLS_D_MIN_SCORE, CellTables, CellsWorker, Claim, ERASE_BINS, ERASE_ROWS, Found, Grid,
+    OsdAttempt, RETRY_MIN_SHIFT, RetryStats, SnrBaseline, SnrBaselineAccum, decode_block_cells,
+    grid_of, rank_osd_attempts,
 };
 #[cfg(feature = "cells-flow")]
 pub use cells_options::{CellsOptions, OsdOptions, SicOptions, decode_block_cells_with};
@@ -87,13 +101,14 @@ pub use cells_options::{CellsOptions, OsdOptions, SicOptions, decode_block_cells
 pub use cells_producer::{CellsProducer, gain_shift_for_peak};
 #[cfg(feature = "cells-flow")]
 pub use coarse_lib::{
-    CellsPart, HalfDbCells, candidate_ready, coarse_sync_gated_cells, merge_cells_parts,
-    search_cells,
+    CellsPart, EMIT_ROWS, HalfDbCells, SAME_PLACE_HZ, SAME_PLACE_S, candidate_ready,
+    coarse_sync_gated_cells, merge_cells_parts, rows_for_dt, same_place, search_cells,
+    search_cells_after,
 };
 #[cfg(feature = "cells-flow")]
 pub use ft8dec_sic::{
     SicScratch, SicStorage, SigState, decode_block_cells_sic, sic_passes, sic_passes_osd,
-    sic_passes_with, sic_signal_capacity,
+    sic_passes_with, sic_passes_with_known, sic_signal_capacity,
 };
 #[cfg(feature = "cells-flow")]
 pub use pre_bp_gate::{BpGate, CELLS_GATE, CELLS_GATE_OSD, CELLS_OSD_RANK, OsdRank};
@@ -112,10 +127,11 @@ mod types;
 // `mfsk_core::ft8::decode_block::*` paths.
 pub use coarse_sync::{
     GatedSearch, HARD_SYNC_POOL, PartialBlock2, SpecFill, coarse_allsum_len, coarse_sync,
-    coarse_sync_banded, coarse_sync_gated, coarse_sync_gated_spec, coarse_sync_with_allsum,
-    coarse_sync_with_allsum_and_lag, coarse_sync_with_allsum_lag_and_partial,
-    coarse_sync_with_allsum_lag_and_rows, coarse_sync_with_lag, coarse_sync_with_lag_and_partial,
-    precompute_coarse_allsum, precompute_coarse_allsum_into,
+    coarse_sync_banded, coarse_sync_gated, coarse_sync_gated_spec, coarse_sync_lag_dt,
+    coarse_sync_with_allsum, coarse_sync_with_allsum_and_lag,
+    coarse_sync_with_allsum_lag_and_partial, coarse_sync_with_allsum_lag_and_rows,
+    coarse_sync_with_lag, coarse_sync_with_lag_and_partial, precompute_coarse_allsum,
+    precompute_coarse_allsum_into,
 };
 #[allow(deprecated)]
 pub use fill_symbol_spectra::{

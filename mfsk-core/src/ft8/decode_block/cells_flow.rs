@@ -26,8 +26,11 @@ use num_traits::Float;
 
 use super::super::decode::{DecodeDepth, DecodeResult};
 use super::super::params::{COSTAS, DEFAULT_BP_MAX_ITER};
+#[cfg(feature = "cells-ap")]
 use super::ap_context::ApContext;
-use super::coarse_lib::{HalfDbCells, coarse_sync_gated_cells, merge_cells_parts, search_cells};
+use super::coarse_lib::{HalfDbCells, coarse_sync_gated_cells};
+#[cfg(feature = "cells-ap")]
+use super::coarse_lib::{merge_cells_parts, search_cells};
 use super::coarse_sync::GatedSearch;
 use super::fill_symbol_spectra::{SymMask, sym_in_mask};
 use super::pre_bp_gate::BpGate;
@@ -43,13 +46,13 @@ use crate::engine::sync::SyncCandidate;
 /// Measured (60 slots, 30 candidates): under 0.15 the retry never decoded anything the first try had not, under 0.25 almost nothing (1
 /// of 1 338 `jt9` decodes), and each skipped retry saves its LLRs, BP and OSD (451 -> 400 M instructions at 30 candidates in the experiment of
 /// section 19; the landed flow is 382 M).
-pub(super) const RETRY_MIN_SHIFT: f32 = 0.25;
+pub const RETRY_MIN_SHIFT: f32 = 0.25;
 
 /// The lowest search score (`ft8_lib`'s, 8..127, in 0.5 dB units) at which the cells flow runs the staircase's variant `d` (the second BP, on `llrd`) for a candidate: below it a
 /// candidate gets `llra` only (at the grid and, if the retry applies, at the retry). Measured over 4 780 slots and the SNR ladders (Issue #765, design note section 27):
 /// **-49 % of the BP passes** over the whole set (-24.5 % on the 60 real slots), **4 of 6 935 decodes lost** (1 of 975 real), no slot of the ladders lost. 21 loses 28, 0 (every candidate) is
 /// the staircase as it was. **A deliberate divergence from WSJT-X** (`ft8b` tries all the variants), like the cells flow itself. [`CellsWorker::new`] keeps the staircase whole
-/// ([`CellsWorker::with_d_min_score`] sets the floor); [`decode_block_cells`] and [`decode_block_cells_sic`] set this one.
+/// ([`CellsWorker::with_d_min_score`] sets the floor); [`decode_block_cells`] and [`decode_block_cells_sic`](super::decode_block_cells_sic) set this one.
 pub const CELLS_D_MIN_SCORE: f32 = 16.0;
 /// Largest half-dB cell: `20 log10 (2^32 - 1)` in 0.5 dB units of power (`spectrogram::half_db`).
 const MAX_CELL: usize = 193;
@@ -57,7 +60,7 @@ const MAX_CELL: usize = 193;
 /// The index of a cell that is not on the slot or the store: no power, as `ft8dec`'s `cellp` returns 0.
 const OUTSIDE: usize = MAX_CELL + 1;
 
-/// `10^(h / 40)` and `10^(h / 20)` for every cell value `h`, and 0 for [`OUTSIDE`].
+/// `10^(h / 40)` and `10^(h / 20)` for every cell value `h`, and 0 for `OUTSIDE` (a cell outside the band).
 /// The 194-entry amplitude and power tables of the cells (`10^(h / 40)`, `10^(h / 20)`, and 0 for a cell outside): made once, read by every fill. 1.5 KB; a firmware
 /// keeps them in a `static` so that they are in internal DRAM.
 pub struct CellTables {
@@ -128,6 +131,71 @@ const ON_GRID: Place = Place {
 pub(super) struct View<'a> {
     pub(super) cells: &'a HalfDbCells,
     pub(super) t: &'a CellTables,
+    /// The footprints of the signals decoded so far, whose tone cells a candidate reads as noise (empty: the cells as they are).
+    pub(super) claims: &'a [Claim],
+}
+
+/// Rows and bins either side of a decoded signal's tone cell that [`Claim::covers`] takes as that signal's. Measured on the host (`docs/notes/CELLS_NEIGHBOUR_ERASURE_DESIGN.md`
+/// section 6.1: 1 and 2 gave the most of the nine settings tried).
+pub const ERASE_ROWS: i32 = 1;
+pub const ERASE_BINS: i64 = 2;
+
+/// A decoded signal's footprint on the cells: the grid place it was decoded at and its 79 tones. A candidate that did not decode reads the cells a claim covers as the
+/// candidate's own noise level ([`CellsWorker::set_claims`]): a decoded neighbour's tone then cannot win a symbol, and a symbol it shares with the candidate's own tone
+/// becomes an erasure. **A deliberate divergence from WSJT-X** (the cells flow's cell-level counterpart of `subtractft8.f90`).
+#[derive(Clone, Debug)]
+pub struct Claim {
+    j0: i32,
+    k: i64,
+    tones: [u8; 79],
+}
+
+impl Claim {
+    /// The footprint of a decode.
+    pub fn of(f: &Found) -> Self {
+        let tones: [u8; 79] =
+            crate::engine::tx::message_to_tones::<crate::ft8::Ft8>(f.res.message77())
+                .try_into()
+                .expect("FT8 has 79 symbols");
+        Self {
+            j0: f.grid.j0,
+            k: f.grid.k,
+            tones,
+        }
+    }
+
+    /// Whether the cell (`row`, `bin`) is within [`ERASE_ROWS`] rows and [`ERASE_BINS`] bins of one of this signal's tone cells.
+    #[inline]
+    fn covers(&self, row: i32, bin: i64) -> bool {
+        // the symbols whose row (`j0 + 2 s`) is within `ERASE_ROWS` of `row`
+        let lo = (row - ERASE_ROWS - self.j0 + 1).div_euclid(2).max(0);
+        let hi = (row + ERASE_ROWS - self.j0).div_euclid(2).min(78);
+        (lo..=hi).any(|s| (bin - (self.k + 2 * self.tones[s as usize] as i64)).abs() <= ERASE_BINS)
+    }
+
+    /// Whether a candidate at `g` is this signal (or its copy beside it: within 2 rows and 3 bins): not one to retry.
+    pub fn is_at(&self, g: Grid) -> bool {
+        (self.j0 - g.j0).abs() <= 2 && (self.k - g.k).abs() <= 3
+    }
+}
+
+/// What [`CellsWorker::retry_round`] did: the candidates it could try (none at a decoded signal's own place), the ones it tried before `stop` ended it, the decodes it added.
+#[derive(Clone, Copy, Debug)]
+pub struct RetryStats {
+    pub eligible: usize,
+    pub tried: usize,
+    pub added: usize,
+    pub stopped: bool,
+}
+
+/// The grid place of a candidate on `cells` (the place [`CellsWorker::decode_candidate_hs`] starts from).
+pub fn grid_of(cells: &HalfDbCells, cand: &SyncCandidate) -> Grid {
+    let df = SAMPLE_RATE_HZ / super::types::NFFT_SPEC as f32;
+    let tstep = cells.rate().cells_nstep() as f32 / cells.rate().hz() as f32;
+    Grid {
+        j0: ((cand.dt_sec + 0.5) / tstep).round() as i32,
+        k: (cand.freq_hz / df).round() as i64,
+    }
 }
 
 impl View<'_> {
@@ -200,6 +268,11 @@ impl View<'_> {
             (1.0 - p.wa) * p.wb,
             p.wa * p.wb,
         );
+        let noise = if self.claims.is_empty() {
+            0.0
+        } else {
+            self.noise_level(g)
+        };
         for (sym, row) in cs.iter_mut().enumerate() {
             if !sym_in_mask(sym, mask) {
                 continue;
@@ -212,9 +285,43 @@ impl View<'_> {
                     (w00 * pw(0, 0) + w10 * pw(p.dr, 0) + w01 * pw(0, p.dc) + w11 * pw(p.dr, p.dc))
                         .sqrt()
                 };
+                let re = if !self.claims.is_empty()
+                    && self
+                        .claims
+                        .iter()
+                        .any(|x| x.covers(g.j0 + 2 * sym as i32, g.k + 2 * t as i64))
+                {
+                    noise
+                } else {
+                    re
+                };
                 *c = Cmplx { re, im: 0.0 };
             }
         }
+    }
+
+    /// The median amplitude of the 79 x 8 cells of the candidate at `g` (the noise level: seven of its eight tones a symbol are noise), from a histogram of the cell values
+    /// (194 counters; no sort, no allocation), cells off the slot or the store left out.
+    fn noise_level(&self, g: Grid) -> f32 {
+        let mut hist = [0u16; OUTSIDE];
+        let mut n = 0u32;
+        for sym in 0..79 {
+            for t in 0..8 {
+                let h = self.h(g, sym, t, 0, 0);
+                if h < OUTSIDE {
+                    hist[h] += 1;
+                    n += 1;
+                }
+            }
+        }
+        let mut acc = 0u32;
+        for (h, &c) in hist.iter().enumerate() {
+            acc += c as u32;
+            if acc * 2 >= n && n > 0 {
+                return self.t.amp[h];
+            }
+        }
+        0.0
     }
 
     /// All 79 symbols (the tests' form of [`fill_mask`](Self::fill_mask)).
@@ -370,22 +477,9 @@ impl SnrBaseline {
         g: Grid,
         tones: &[u8; 79],
     ) -> Option<f32> {
-        let view = View { cells, t: tables };
         let col = usize::try_from(g.k).ok()?.checked_sub(self.first_bin)?;
         let base_db = *self.base_db.get(col)?;
-        let energy = |dr: i32, dc: i32| -> f32 {
-            tones
-                .iter()
-                .enumerate()
-                .map(|(sym, &t)| tables.pow[view.h(g, sym, t as usize, dr, dc)])
-                .sum()
-        };
-        let mut xsig = 0.0f32;
-        for dr in -1..=1 {
-            for dc in -1..=1 {
-                xsig = xsig.max(energy(dr, dc));
-            }
-        }
+        let xsig = signal_energy(cells, tables, g, tones);
         let xbase = 10.0f32.powf(base_db / 10.0);
         (xbase > 0.0 && xbase.is_finite()).then_some(xsig / xbase)
     }
@@ -416,6 +510,90 @@ impl SnrBaseline {
     }
 }
 
+/// The power of the 79 transmitted `tones` at grid place `g` (the best of the 3 x 3 cells round it: a signal half a cell off loses up to 3 dB), in the cells' power
+/// units: `SnrBaseline::ratio`'s `xsig`. Absolute within one store, so two decodes of one slot compare without a baseline (`keep_stronger`).
+pub(crate) fn signal_energy(
+    cells: &HalfDbCells,
+    tables: &CellTables,
+    g: Grid,
+    tones: &[u8; 79],
+) -> f32 {
+    let view = View {
+        claims: &[],
+        cells,
+        t: tables,
+    };
+    let energy = |dr: i32, dc: i32| -> f32 {
+        tones
+            .iter()
+            .enumerate()
+            .map(|(sym, &t)| tables.pow[view.h(g, sym, t as usize, dr, dc)])
+            .sum()
+    };
+    let mut xsig = 0.0f32;
+    for dr in -1..=1 {
+        for dc in -1..=1 {
+            xsig = xsig.max(energy(dr, dc));
+        }
+    }
+    xsig
+}
+
+/// How much stronger (dB) a second decode of a message must be to take the first one's place in a round ([`keep_stronger`]).
+const ENERGY_MARGIN_DB: f32 = 3.0;
+
+/// A decode with at most this many hard errors is a clean one: of two clean decodes of a message the stronger is kept whatever their errors ([`keep_stronger`]).
+/// **Chosen from two cases, not tuned**: the IC-705's own transmission (+38 dB in `jt9`) decodes with 1 hard error at its place and 0 at its copies 100 Hz off
+/// (its distortion spreads its power onto the other tones there; `tests/cells_strong_duplicate.rs`), and `websdr_test11`'s `K4VBM HA8EK RR73` decodes at six
+/// places with 11 to 23, its own with 13.
+const CLEAN_HARD_ERRORS: u32 = 5;
+
+/// `f` into `known` unless its message is there already; if it is, at an index this call added (`>= before`: a "round" is one call of `decode_round`, `osd_pass`
+/// or `decode_partner`, so an OSD or partner decode does not replace the BP round's before it), `f` has no more hard errors than that entry and is more than
+/// [`ENERGY_MARGIN_DB`] stronger ([`signal_energy`] in `cells`), `f` takes that entry's place; a clean `f` (at most [`CLEAN_HARD_ERRORS`]) needs only the margin. True if `f` was added. An entry of an earlier call (a SIC pass) is
+/// left as it is: it may have been subtracted.
+///
+/// **Divergence from WSJT-X**: `ft8_decode.f90` keeps the first decode of a message; this keeps the stronger. WSJT-X ranks its candidates by raw sync power, so a
+/// signal comes before its copies and the first is the signal; the cells search ranks by a score normalised by the local baseline, which a strong signal's own
+/// sidebands raise, and put a copy 100 Hz off first (2026-12-06: an IC-705 into a dummy load, 100 Hz sidebands at -21 dB; `jt9` +29 dB at 1 474 Hz, the cells
+/// flow +9 dB at 1 375 Hz; `tests/cells_strong_duplicate.rs`). Both conditions, because the energy alone is pulled up by other stations under the message's tones:
+/// on ft8_lib's `websdr_test11` it replaced `K4VBM HA8EK RR73` at its place (2 481 Hz, -16 dB; `jt9` 2 480 Hz, -18 dB) by a decode 250 Hz down among two strong
+/// stations ("+13 dB", 17 hard errors against 13). The errors are not a rule for a clean decode: a strong transmission's own distortion puts power on its other
+/// tones, and its place had 1 hard error to its copies' 0 (2026-12-06, 24 dB apart in energy); measured at both cases, neither the tones' contrast with the
+/// other seven, the Costas symbols' energy or contrast, nor the DT tells the places apart, so the errors decide only between decodes that are not clean. The
+/// 3 dB margin is not tuned: the cases it was made for are 21 and 24 dB apart.
+fn keep_stronger(
+    cells: &HalfDbCells,
+    tables: &CellTables,
+    known: &mut Vec<Found>,
+    before: usize,
+    f: Found,
+) -> bool {
+    let Some(i) = known
+        .iter()
+        .position(|o| o.res.message77() == f.res.message77())
+    else {
+        known.push(f);
+        return true;
+    };
+    if i >= before {
+        let tones: [u8; 79] =
+            crate::engine::tx::message_to_tones::<crate::ft8::Ft8>(f.res.message77())
+                .try_into()
+                .expect("FT8 has 79 symbols");
+        let (new, old) = (
+            signal_energy(cells, tables, f.grid, &tones),
+            signal_energy(cells, tables, known[i].grid, &tones),
+        );
+        if (f.res.hard_errors <= known[i].res.hard_errors || f.res.hard_errors <= CLEAN_HARD_ERRORS)
+            && new > old * 10f32.powf(ENERGY_MARGIN_DB / 10.0)
+        {
+            known[i] = f;
+        }
+    }
+    false
+}
+
 /// A worker of the cells flow over **memory the caller owns**: the staging block of 79 x 8 spectra (internal DRAM on a board: its existing staging pair), the BP scratch
 /// (about 12 KB, made once per worker) and the tables. [`decode_candidate`](Self::decode_candidate) allocates nothing for a candidate that does not decode (OSD off: the OSD
 /// fallback makes a scratch of its own), so a firmware runs one worker a core and pulls candidates from a queue. `decode_block_cells` and `decode_block_cells_sic` make one
@@ -434,15 +612,25 @@ pub struct CellsWorker<'a> {
     osd_queued: u64,
     osd_ran: u64,
     /// The operator's QSO: the AP rung runs on the candidates near the partner ([`with_ap_context`](CellsWorker::with_ap_context)).
+    #[cfg(feature = "cells-ap")]
     ap_ctx: Option<ApContext>,
     /// The faithful ladder's AP step ([`with_ladder_ap`](CellsWorker::with_ladder_ap)); off, as on the board.
     ladder_ap: bool,
+    /// The blind-CQ rung ([`with_blind_cq`](CellsWorker::with_blind_cq)); off by default.
+    blind_cq: bool,
+    /// The decoded signals whose tone cells the next attempts read as noise ([`set_claims`](CellsWorker::set_claims)); empty by default.
+    claims: Vec<Claim>,
+    /// The same, borrowed ([`set_claims_slice`](CellsWorker::set_claims_slice)): for a firmware that keeps the list in a static and cannot afford a copy on its heap. Read when `claims` is empty.
+    claims_slice: &'a [Claim],
 }
 
 /// The half width of the band [`CellsWorker::decode_partner`] searches round the partner's frequency, Hz (8 bins of 3.125 Hz), and how many candidates it keeps.
+#[cfg(feature = "cells-ap")]
 const PARTNER_HALF_BAND_HZ: f32 = 25.0;
+#[cfg(feature = "cells-ap")]
 const PARTNER_CANDIDATES: usize = 4;
 /// The search keeps this many before the DT window is applied (the window drops the ones that sit far from where the partner was).
+#[cfg(feature = "cells-ap")]
 const PARTNER_POOL: usize = 12;
 
 /// An attempt queued for the OSD fallback ([`CellsWorker::take_osd_attempts`]): the candidate, the place of the attempt and its `OsdRank` score. Opaque; it can be moved to
@@ -488,7 +676,8 @@ impl OsdAttempt {
 /// The best `k` of `attempts` by score, best first (the rest dropped): what [`CellsWorker::osd_pass`] runs. A firmware with two cores gathers the attempts of both
 /// workers, ranks them here and deals the first `k` out between the workers.
 pub fn rank_osd_attempts(attempts: &mut Vec<OsdAttempt>, k: usize) {
-    attempts.sort_by(OsdAttempt::order);
+    // stable, as `sort_by` (`engine::small_sort`)
+    crate::engine::small_sort::insertion_sort_by(attempts, OsdAttempt::order);
     attempts.truncate(k);
 }
 
@@ -510,9 +699,109 @@ impl<'a> CellsWorker<'a> {
             pending: Vec::new(),
             osd_queued: 0,
             osd_ran: 0,
+            #[cfg(feature = "cells-ap")]
             ap_ctx: None,
             ladder_ap: false,
+            blind_cq: false,
+            claims: Vec::new(),
+            claims_slice: &[],
         }
+    }
+
+    /// The claims as a borrowed slice (no copy, no allocation): what the attempts from now on read when [`set_claims`](Self::set_claims) was not used.
+    pub fn set_claims_slice(&mut self, claims: &'a [Claim]) {
+        self.claims_slice = claims;
+    }
+
+    /// The decoded signals whose tone cells the attempts from now on read as the candidate's noise level ([`Claim`]); an empty list (the default) reads the cells as they are.
+    /// The attempts it queues for the OSD ([`take_osd_attempts`](Self::take_osd_attempts)) are run with the claims the worker holds **when they run**.
+    pub fn set_claims(&mut self, claims: Vec<Claim>) {
+        self.claims = claims;
+    }
+
+    /// The retry round: the candidates of `cands` (the first `max_cand`) that no decode in `known` sits at, decoded once more with the cells the decodes cover read as
+    /// noise ([`Claim`]), in the list's order; each new decode (one `known` and `added` do not have) is a claim for the candidates after it and is pushed to `added`.
+    /// Then the OSD of the queued attempts of this round, `osd_k` of them (the worker's OSD must be deferred and `depth` have `osd`; `0`: no OSD, the queue dropped). `stop`
+    /// is asked before each candidate: `true` ends the round (the late path's time box). The worker's claims are cleared at the end.
+    #[allow(clippy::too_many_arguments)]
+    pub fn retry_round<'k>(
+        &mut self,
+        cells: &HalfDbCells,
+        cands: &[(SyncCandidate, u8)],
+        max_cand: usize,
+        depth: DecodeDepth,
+        min_shift: f32,
+        known: impl IntoIterator<Item = &'k Found> + Clone,
+        added: &mut Vec<Found>,
+        osd_k: usize,
+        mut stop: impl FnMut() -> bool,
+    ) -> RetryStats {
+        self.claims.clear();
+        self.claims.extend(known.clone().into_iter().map(Claim::of));
+        let eligible = cands
+            .iter()
+            .take(max_cand)
+            .filter(|(c, _)| !self.claimed_at(grid_of(cells, c)))
+            .count();
+        let (mut tried, mut stopped) = (0, false);
+        let before = added.len();
+        for (cand, hs) in cands.iter().take(max_cand) {
+            if self.claimed_at(grid_of(cells, cand)) {
+                continue;
+            }
+            if stop() {
+                stopped = true;
+                break;
+            }
+            tried += 1;
+            if let Some(f) = self.decode_candidate_hs(cells, cand, *hs, depth, min_shift)
+                && known
+                    .clone()
+                    .into_iter()
+                    .all(|o| o.res.message77() != f.res.message77())
+                && added.iter().all(|o| o.res.message77() != f.res.message77())
+            {
+                self.claims.push(Claim::of(&f));
+                added.push(f);
+            }
+        }
+        if osd_k > 0 && !stopped {
+            // the OSD's decodes are pushed after the round's own; one `known` has (same 77 bits) is not added again
+            let mut more: Vec<Found> = Vec::new();
+            self.osd_pass(cells, osd_k, depth, &mut more);
+            for f in more {
+                if known
+                    .clone()
+                    .into_iter()
+                    .all(|o| o.res.message77() != f.res.message77())
+                    && added.iter().all(|o| o.res.message77() != f.res.message77())
+                {
+                    added.push(f);
+                }
+            }
+        } else {
+            let _ = self.take_osd_attempts();
+        }
+        self.claims.clear();
+        RetryStats {
+            eligible,
+            tried,
+            added: added.len() - before,
+            stopped,
+        }
+    }
+
+    /// One more claim.
+    pub fn push_claim(&mut self, claim: Claim) {
+        self.claims.push(claim);
+    }
+
+    /// Whether a claim sits at `g` ([`Claim::is_at`]): the candidate there is a decoded signal's own place, not one to retry.
+    pub fn claimed_at(&self, g: Grid) -> bool {
+        self.claims
+            .iter()
+            .chain(self.claims_slice)
+            .any(|c| c.is_at(g))
     }
 
     /// This worker running the faithful ladder's AP step on a candidate the staircase fails (`process_candidates.rs` "Step 4": the
@@ -520,9 +809,18 @@ impl<'a> CellsWorker<'a> {
     /// runs: until S4 of `docs/notes/FIXED_POINT_DECOUPLING_PLAN.md` the host build ran it whatever the options, at 2-3x the time and
     /// no decode that shows (`PI3_JT9_GAP.md` section 21), so the cells flow decoded differently on a Linux host (611 rows on the
     /// board build, 635 with `fft-rustfft`: `tests/cells_backend_parity.rs`). Not the QSO-context rung
-    /// ([`with_ap_context`](Self::with_ap_context)).
+    /// (`with_ap_context`, feature `cells-ap`).
     pub fn with_ladder_ap(mut self, ladder_ap: bool) -> Self {
         self.ladder_ap = ladder_ap;
+        self
+    }
+
+    /// This worker running the **blind-CQ rung** on a candidate the staircase fails (`ft8b.f90`'s `iaptype 1`, pass 12: `CQ` and i3 locked, 32 bits, no call known), anywhere in the
+    /// band, in the stages upstream tries it in (no context, or a context whose stage [`allows_blind_cq`](super::ApStage::allows_blind_cq): `Calling`, `Signoff`), on the board's numeric path: the one-symbol LLRs `a` and `d`, NMS BP and, with the OSD on, the masked OSD (the QSO-context rung's machinery, `with_ap_context`, which runs first
+    /// when the candidate is near the partner). **Off by default.** Needs the feature `cells-ap` (without it the flag has no effect); in an `fft-rustfft` build with
+    /// [`with_ladder_ap`](Self::with_ladder_ap) on, the faithful step 4 runs pass 12 instead. Divergences from WSJT-X: those of the QSO rung (`a` / `d` instead of `llra` / `llrc`, NMS BP).
+    pub fn with_blind_cq(mut self, blind_cq: bool) -> Self {
+        self.blind_cq = blind_cq;
         self
     }
 
@@ -543,12 +841,14 @@ impl<'a> CellsWorker<'a> {
     /// This worker with the operator's QSO ([`ApContext`]) set, or cleared with `None` (the default: no AP, every decode as before). With one, a candidate within
     /// [`ApContext::WINDOW_HZ`] of the partner that the BP staircase and the OSD did not decode gets the context's AP passes (`ft8b.f90` `ipass` 5..11: the bits of the
     /// message the partner is expected to send locked, then the masked BP and OSD). **A divergence from WSJT-X**, off unless set.
+    #[cfg(feature = "cells-ap")]
     pub fn with_ap_context(mut self, ap_ctx: Option<ApContext>) -> Self {
         self.ap_ctx = ap_ctx;
         self
     }
 
     /// [`with_ap_context`](Self::with_ap_context) on a worker that is kept (the application refreshes the context between slots).
+    #[cfg(feature = "cells-ap")]
     pub fn set_ap_context(&mut self, ap_ctx: Option<ApContext>) {
         self.ap_ctx = ap_ctx;
     }
@@ -557,6 +857,7 @@ impl<'a> CellsWorker<'a> {
     /// minimum**: the partner may be below what the slot's search keeps, section 23 of `docs/notes/PI3_JT9_GAP.md`: in a busy band knowing where it is is worth about 1 dB and the AP
     /// another 1.5-2), each decoded with the AP rung and **without the pre-BP gate** (fitted without AP). A decode already in `known` is not added again. Returns how many
     /// were added; 0 without a context or in a stage with no pass ([`ApStage::Calling`](super::ApStage::Calling)).
+    #[cfg(feature = "cells-ap")]
     pub fn decode_partner(
         &mut self,
         cells: &HalfDbCells,
@@ -588,10 +889,8 @@ impl<'a> CellsWorker<'a> {
         // next `osd_pass` and to take one of its `k` places. The round has tried these places blind already; what is queued here is dropped.
         let queued = self.pending.len();
         for (cand, hs) in &cands {
-            if let Some(f) = self.decode_candidate_hs(cells, cand, *hs, depth, min_shift)
-                && !known.iter().any(|o| o.res.message77() == f.res.message77())
-            {
-                known.push(f);
+            if let Some(f) = self.decode_candidate_hs(cells, cand, *hs, depth, min_shift) {
+                keep_stronger(cells, self.tables, known, before, f);
             }
         }
         self.pending.truncate(queued);
@@ -661,9 +960,25 @@ impl<'a> CellsWorker<'a> {
     ) -> Option<DecodeResult> {
         let gate = self.gate.zip(hs).map(|(gate, hs)| GateCtx { gate, hs });
         let view = View {
+            claims: if self.claims.is_empty() {
+                self.claims_slice
+            } else {
+                &self.claims
+            },
             cells,
             t: self.tables,
         };
+        let pass = PassCtx::FIRST
+            .with_bp(StaircaseBp::MinSum)
+            .with_ladder_ap(self.ladder_ap)
+            .skip_d(cand.score < self.d_min_score)
+            .with_osd_seeds(self.osd_seeds)
+            .with_osd_mode(mode, hs.unwrap_or(0))
+            .with_gate(gate);
+        #[cfg(feature = "cells-ap")]
+        let pass = pass
+            .with_ap_context(self.ap_ctx)
+            .with_blind_cq(self.blind_cq);
         process_candidate_with_scratch_ctx(
             self.cs,
             self.bp,
@@ -678,14 +993,7 @@ impl<'a> CellsWorker<'a> {
                 DEFAULT_BP_MAX_ITER
             },
             &[],
-            PassCtx::FIRST
-                .with_bp(StaircaseBp::MinSum)
-                .with_ladder_ap(self.ladder_ap)
-                .skip_d(cand.score < self.d_min_score)
-                .with_osd_seeds(self.osd_seeds)
-                .with_osd_mode(mode, hs.unwrap_or(0))
-                .with_gate(gate)
-                .with_ap_context(self.ap_ctx),
+            pass,
         )
     }
 
@@ -776,10 +1084,8 @@ impl<'a> CellsWorker<'a> {
         rank_osd_attempts(&mut pend, k);
         let before = known.len();
         for a in &pend {
-            if let Some(d) = self.run_osd_attempt(cells, a, depth)
-                && !known.iter().any(|o| o.res.message77() == d.res.message77())
-            {
-                known.push(d);
+            if let Some(d) = self.run_osd_attempt(cells, a, depth) {
+                keep_stronger(cells, self.tables, known, before, d);
             }
         }
         pend.clear();
@@ -833,6 +1139,7 @@ impl<'a> CellsWorker<'a> {
         self.queue_if_deferred(cand, hs, g, None);
         if found.is_none() {
             let p = View {
+                claims: &[],
                 cells,
                 t: self.tables,
             }
@@ -865,10 +1172,8 @@ impl<'a> CellsWorker<'a> {
     ) -> usize {
         let before = known.len();
         for (cand, hs) in cands.iter().take(max_cand) {
-            if let Some(f) = self.decode_candidate_hs(cells, cand, *hs, depth, min_shift)
-                && !known.iter().any(|o| o.res.message77() == f.res.message77())
-            {
-                known.push(f);
+            if let Some(f) = self.decode_candidate_hs(cells, cand, *hs, depth, min_shift) {
+                keep_stronger(cells, self.tables, known, before, f);
             }
         }
         known.len() - before
@@ -886,8 +1191,10 @@ impl<'a> CellsWorker<'a> {
 /// `snr_db` is [`SnrBaseline`]'s (against `jt9`'s: mean 0, SD 2.1 dB **in-sample**, OSD off, `tests/cells_flow_accuracy.rs`).
 ///
 /// **A deliberate divergence from WSJT-X** (see this module). Peak memory: the cells (172 KB at 200-3000 Hz, made as bytes by the demux: no
-/// `u16` band in between) plus the scores of the band (n_carriers x 60 bytes) and the spectra of one candidate; 258 KB on the host heap meter
-/// at 200-3000 Hz, against 422 KB for the `fine_sync_at` flow. Candidates are taken in the search's hard-sync order (no block-0 re-rank).
+/// `u16` band in between) plus the search's selection (at most 3 600 positions of 6 bytes since 2026-12; before, the scores of the band, n_carriers
+/// x 60 bytes, and every position above a cut) and the spectra of one candidate; 258 KB on the host heap meter at 200-3000 Hz before the bounded
+/// selection (not measured since on the host; the Cortex-M33's window path: 279 -> 223 KB, `docs/notes/ICAP_FIT.md`), against 422 KB for the
+/// `fine_sync_at` flow. Candidates are taken in the search's hard-sync order (no block-0 re-rank).
 pub fn decode_block_cells<S: AudioSample>(
     audio: &[S],
     rate: Ft8Rate,
@@ -921,7 +1228,7 @@ fn decode_cells_inner<S: AudioSample>(
     Some(known.into_iter().map(|f| f.res).collect())
 }
 
-/// A decode with the grid place of the candidate it came from (the place [`View::refine`] starts from).
+/// A decode with the grid place of the candidate it came from (the place `View::refine` starts from).
 pub struct Found {
     pub res: DecodeResult,
     pub grid: Grid,
@@ -1060,6 +1367,7 @@ mod tests {
                 .unwrap();
             let t = CellTables::new();
             let v = View {
+                claims: &[],
                 cells: &cells,
                 t: &t,
             };
@@ -1212,6 +1520,7 @@ mod tests {
         };
         let t = CellTables::new();
         let v = View {
+            claims: &[],
             cells: &cells,
             t: &t,
         };
@@ -1247,6 +1556,7 @@ mod tests {
         let cells = HalfDbCells::from_parts(nf, nt, 0, Ft8Rate::Hz8000, data);
         let t = CellTables::new();
         let v = View {
+            claims: &[],
             cells: &cells,
             t: &t,
         };
@@ -1324,6 +1634,7 @@ mod tests {
             coarse_sync_gated_cells(&mut SliceSource(&a), Ft8Rate::Hz8000, &search(), 1).unwrap();
         let t = CellTables::new();
         let v = View {
+            claims: &[],
             cells: &cells,
             t: &t,
         };

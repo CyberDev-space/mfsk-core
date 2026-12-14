@@ -155,6 +155,68 @@ fn sic_over_one_storage_equals_sic_with_fresh_memory() {
     }
 }
 
+/// `SicScratch::gain_shift` given the slot's own gain (`gain_shift_for_peak` of its peak) gives the SIC's results to the bit, and another gain changes them: the
+/// knob a QSO terminal uses when the later passes read a narrow band rebuilt round its partner (`examples/ap_busy_cells.rs`, `NarrowBand`), whose own peak
+/// would put the rewritten cells on another scale. **Fails if** the given gain is ignored (the second assertion) or the default path changes (the first).
+#[test]
+fn a_given_gain_shift_equal_to_the_slots_changes_nothing() {
+    use mfsk_core::ft8::decode_block::{
+        SicStorage, gain_shift_for_peak, sic_passes, sic_signal_capacity,
+    };
+    let tables = CellTables::new();
+    let mut cs: Box<[[Cmplx<f32>; 8]; 79]> =
+        vec![[Cmplx::<f32>::default(); 8]; 79].try_into().unwrap();
+    let mut bp = Box::new(Ft8BpScratch::new());
+    let mut worker = CellsWorker::new(&mut cs, &mut bp, &tables);
+    let (max_cand, passes) = (30usize, 2usize);
+    let mut storage = SicStorage::new(Ft8Rate::Hz8000, sic_signal_capacity(max_cand, passes));
+    let search = GatedSearch::new(200.0, 3000.0, 1.3, 30);
+    let a = audio("qso3_busy");
+    let own = gain_shift_for_peak(a.iter().map(|&v| i32::from(v).abs()).max().unwrap_or(1));
+    let mut run = |shift: Option<u32>| {
+        let (cands, mut cells) =
+            coarse_sync_gated_cells(&mut SliceSource(&a), Ft8Rate::Hz8000, &search, 1).unwrap();
+        let mut scratch = storage.scratch();
+        if let Some(s) = shift {
+            scratch = scratch.gain_shift(s);
+        }
+        sic_passes(
+            &mut SliceSource(&a),
+            Ft8Rate::Hz8000,
+            &search,
+            max_cand,
+            DecodeDepth::EMBEDDED,
+            passes,
+            &cands,
+            &mut cells,
+            &tables,
+            &mut worker,
+            &mut scratch,
+        )
+        .iter()
+        .map(|d| {
+            (
+                unpack77(d.message77()),
+                d.freq_hz.to_bits(),
+                d.dt_sec.to_bits(),
+            )
+        })
+        .collect::<Vec<_>>()
+    };
+    let read = run(None);
+    assert!(!read.is_empty());
+    assert_eq!(
+        run(Some(own)),
+        read,
+        "the slot's own gain, given, changed the SIC"
+    );
+    assert_ne!(
+        run(Some(own + 3)),
+        read,
+        "a gain 18 dB off changed nothing: the given gain is not used"
+    );
+}
+
 /// A scratch built for fewer signals than the flow can decode is refused, not overrun.
 #[test]
 #[should_panic(expected = "the SicScratch holds")]
@@ -1030,7 +1092,7 @@ fn full_keys(r: &[mfsk_core::ft8::decode::DecodeResult]) -> Vec<(Option<String>,
 }
 
 /// `CellsOptions` and `decode_block_cells_with`: each preset gives, on the three recordings, **exactly** what the chain it stands for gives (messages, frequency, DT and SNR, bit for bit): `PLAIN` is
-/// `decode_block_cells`; `p0_window()` the worker with the `d` floor 16, `CELLS_GATE_OSD`, seeds `AD`, the OSD deferred, `decode_round_osd(k = 6)` and the SNR baseline; `p0_late()` the same
+/// `decode_block_cells`; `p0_window()` the worker with the `d` floor 16, `CELLS_GATE_OSD`, seeds `AD`, the OSD deferred, `decode_round_osd(k = 6)` and the SNR baseline; `p1_late()` the same
 /// under `sic_passes_osd` (2 passes, k = 6); an `Inline` OSD the worker's plain `decode_round` with the OSD on. **Fails if** any option is read wrongly (a floor, the gate, the seeds, the cap, the
 /// passes) or the one-shot entry does something the chain does not.
 #[test]
@@ -1039,11 +1101,11 @@ fn the_presets_are_the_chains_they_stand_for() {
         CELLS_GATE_OSD, CellsOptions, OsdOptions, OsdSeeds, SicStorage, SnrBaseline,
         decode_block_cells, decode_block_cells_with, sic_passes_osd, sic_signal_capacity,
     };
-    // the builders are the presets' own fields: p0_late is p0_window with two SIC passes, and a candidate count / floor override lands
+    // the builders are the presets' own fields: p1_late is p0_window with two SIC passes, and a candidate count / floor override lands
     use mfsk_core::ft8::decode_block::SicOptions;
     assert_eq!(
         CellsOptions::p0_window().with_sic(Some(SicOptions::new(2))),
-        CellsOptions::p0_late()
+        CellsOptions::p1_late()
     );
     let o = CellsOptions::p0_window()
         .with_max_cand(20)
@@ -1116,7 +1178,7 @@ fn the_presets_are_the_chains_they_stand_for() {
         let got = decode_block_cells_with(&a, Ft8Rate::Hz8000, &search, &opts).unwrap();
         assert_eq!(full_keys(&got), full_keys(&want), "{name}: an inline OSD");
 
-        // p0_late = sic_passes_osd, 2 passes, k = 6
+        // p1_late = sic_passes_osd, 2 passes, k = 6
         let (mut cs, mut bp) = mk();
         let mut w = CellsWorker::new(&mut cs, &mut bp, &tables)
             .with_d_min_score(16.0)
@@ -1138,8 +1200,8 @@ fn the_presets_are_the_chains_they_stand_for() {
             &mut storage.scratch(),
             6,
         );
-        let got = decode_block_cells_with(&a, Ft8Rate::Hz8000, &search, &CellsOptions::p0_late())
+        let got = decode_block_cells_with(&a, Ft8Rate::Hz8000, &search, &CellsOptions::p1_late())
             .unwrap();
-        assert_eq!(full_keys(&got), full_keys(&want), "{name}: p0_late");
+        assert_eq!(full_keys(&got), full_keys(&want), "{name}: p1_late");
     }
 }

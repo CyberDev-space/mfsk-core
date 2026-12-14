@@ -365,7 +365,7 @@ const S3_FLOOR_30: usize = 289;
 #[cfg(feature = "fixed-point")]
 const S3_MAX_EXTRAS: usize = 7;
 
-/// The CoreS3's two P0 configurations (`CellsOptions::p0_window()`, `p0_late()`; `docs/notes/PROFILES.md` section 10) on the 22 recordings at 8 kHz, against `jt9`'s 402. A strategy that
+/// The two MCU configurations (`CellsOptions::p0_window()`, P0's window path, and `p1_late()`, the CoreS3's late path; `docs/notes/PROFILES.md` section 10) on the 22 recordings at 8 kHz, against `jt9`'s 402. A strategy that
 /// reads weak words (the OSD, seeds `a` and `d`, the gate, the subtraction) is where a phantom comes from, so each ships with its **precision guard**: the floors are the measured
 /// figures (2026-11-27), the extras are held to the attested or pinned set (`S3_DEBT`, `profile::ATTESTED_EXTRAS`) and to a ceiling, and `the_p0_configurations_decode_nothing_from_noise` holds 200 slots
 /// of noise to **zero** decodes.
@@ -375,6 +375,7 @@ fn p0_on_the_recordings(
     what: &str,
     floor: usize,
     max_extras: usize,
+    debt: &[(&str, &str)],
 ) {
     let mut runs = BTreeMap::new();
     for stem in profile::stems() {
@@ -399,7 +400,8 @@ fn p0_on_the_recordings(
     );
     for u in &s.unexplained_list {
         assert!(
-            S3_DEBT.contains(&(u.0.as_str(), u.1.as_str())),
+            S3_DEBT.contains(&(u.0.as_str(), u.1.as_str()))
+                || debt.contains(&(u.0.as_str(), u.1.as_str())),
             "{what}: a decode jt9 lacks that is not attested and not pinned debt: {u:?}"
         );
     }
@@ -410,22 +412,62 @@ fn p0_on_the_recordings(
 fn the_p0_window_configuration_meets_its_floor() {
     p0_on_the_recordings(
         &mfsk_core::ft8::decode_block::CellsOptions::p0_window(),
-        "P0 window",
+        "P0 window (p0_window)",
         P0_WINDOW_FLOOR,
         P0_WINDOW_MAX_EXTRAS,
+        &[],
     );
 }
 
 #[cfg(feature = "fixed-point")]
 #[test]
-fn the_p0_late_configuration_meets_its_floor() {
+fn the_p1_late_configuration_meets_its_floor() {
     p0_on_the_recordings(
-        &mfsk_core::ft8::decode_block::CellsOptions::p0_late(),
-        "P0 late",
+        &mfsk_core::ft8::decode_block::CellsOptions::p1_late(),
+        "P1 late (p1_late)",
         P0_LATE_FLOOR,
         P0_LATE_MAX_EXTRAS,
+        &[],
     );
 }
+
+/// The CoreS3's window path as it runs (24 candidates, `CellsOptions::p1_window`) and the P2 configuration (`CellsOptions::p2_late`, `mfsk-serve`'s): each with its floor and ceiling.
+#[cfg(feature = "fixed-point")]
+#[test]
+fn the_esp32s3_window_and_p2_configurations_meet_their_floors() {
+    use mfsk_core::ft8::decode_block::CellsOptions;
+    p0_on_the_recordings(
+        &CellsOptions::p1_window(),
+        "P1 window (p1_window, ESP32-S3)",
+        P0_WINDOW_ESP32S3_FLOOR,
+        P0_WINDOW_ESP32S3_MAX_EXTRAS,
+        &[],
+    );
+    p0_on_the_recordings(
+        &CellsOptions::p2_late(),
+        "P2 late",
+        P2_LATE_FLOOR,
+        P2_LATE_MAX_EXTRAS,
+        &P2_DEBT,
+    );
+}
+
+/// Measured 2026-12-06, `jt9`'s 402: the ESP32-S3's window 276 (extras 2; `p0_window`'s 30 candidates 280); P2 338 (extras 9).
+#[cfg(feature = "fixed-point")]
+const P0_WINDOW_ESP32S3_FLOOR: usize = 276;
+#[cfg(feature = "fixed-point")]
+const P0_WINDOW_ESP32S3_MAX_EXTRAS: usize = 2;
+#[cfg(feature = "fixed-point")]
+const P2_LATE_FLOOR: usize = 338;
+#[cfg(feature = "fixed-point")]
+const P2_LATE_MAX_EXTRAS: usize = 9;
+/// **Judged 2026-12-06: a real transmission `jt9` misses here.** The one output of the P2 configuration that `jt9` lacks and that is neither attested
+/// (`profile::ATTESTED_EXTRAS`) nor in `S3_DEBT`, found when the configuration `mfsk-serve` ships was first put under this guard: the same message is `jt9`'s in
+/// `websdr_test11` (1410 Hz, -18 dB; faithful Deep decodes it there too), so W1JGM is repeating its `R-22` to VE6BTC and the SIC's three passes find the weaker copy
+/// here, which `jt9` and faithful Deep (AP off, CQ, full) do not. A CRC false accept would not spell two real calls and a message seen elsewhere. Not checked: the
+/// frequency of this decode against 1410 Hz.
+#[cfg(feature = "fixed-point")]
+const P2_DEBT: [(&str, &str); 1] = [("websdr_test9", "VE6BTC W1JGM R-22")];
 
 /// Measured 2026-11-27, `jt9`'s 402: window 280 (extras 2), late 324 (extras 5). The plain cells flow with the faithful inline OSD gets 286 / 332 (the gate, seeds `a` and `d` and the cap of 6 cost 6 and 8
 /// on these 22 recordings: 2 %, against 0.6 % on the 4 780 slots of design note section 29).
@@ -456,7 +498,7 @@ fn noise_slot(seed: u64, sigma: f32) -> Vec<i16> {
         .collect()
 }
 
-/// **The precision guard of the P0 configurations**: 200 slots of noise a path, 400 in all (50 each at four levels, from a few counts to a loud floor) decode **nothing** with the window path and the late path (the
+/// **The precision guard of the MCU configurations** (P0, P1): 200 slots of noise a path, 400 in all (50 each at four levels, from a few counts to a loud floor) decode **nothing** with the window path and the late path (the
 /// capped OSD reads the best-ranked failed words of a slot, and the subtraction passes read what is left: both are where a CRC-passing phantom would come from). A decode here is a regression
 /// or a real discovery about the CRC and the plausibility checks, and the test reports it by slot and message. **Fails if** any slot decodes; try it with the OSD's CRC check removed.
 #[cfg(feature = "fixed-point")]
@@ -466,7 +508,9 @@ fn the_p0_configurations_decode_nothing_from_noise() {
     let mut phantoms = Vec::new();
     for (i, (name, options)) in [
         ("window", CellsOptions::p0_window()),
-        ("late", CellsOptions::p0_late()),
+        ("late", CellsOptions::p1_late()),
+        ("window, ESP32-S3", CellsOptions::p1_window()),
+        ("P2 late", CellsOptions::p2_late()),
     ]
     .into_iter()
     .enumerate()

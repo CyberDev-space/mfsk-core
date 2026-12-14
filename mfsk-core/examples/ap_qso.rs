@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! The QSO-context AP at the reply window, measured (`docs/notes/PI3_JT9_GAP.md` section 22): a weak reply to the operator in an AWGN band, decoded by
 //!
-//! - `cells`: the cells flow's `p0_late` as the board runs it (no AP for a reply: the blind-CQ rung only takes `CQ`),
+//! - `cells`: the cells flow's `p1_late` as the board runs it (no AP for a reply: the blind-CQ rung only takes `CQ`),
 //! - `blind`: the faithful `Decoder<Ft8>` at `Depth::Deep`, AP off,
 //! - `ap`: the same with the QSO context and the Rx frequency (the ceiling: the faithful pipeline's own search),
 //! - `c1` / `c9`: `decode_candidates` of **only the partner's frequency** (one candidate, or a 3 x 3 grid of 3.125 Hz and 40 ms round it) with the QSO-context AP: the window hybrid.
@@ -99,7 +99,7 @@ fn cells(pcm: &[i16]) -> Vec<String> {
         &a,
         Ft8Rate::Hz8000,
         &GatedSearch::new(200.0, 3000.0, 1.3, 30),
-        &CellsOptions::p0_late(),
+        &CellsOptions::p1_late(),
     )
     .expect("8 kHz")
     .iter()
@@ -457,7 +457,7 @@ fn errors(trials: u64) {
 
 /// The cells flow's window (`p0_window`'s staircase and the capped OSD) with and without the QSO context: the AP rung of the cells flow and the partner's own candidates
 /// (`CellsWorker::with_ap_context`, `decode_partner`). `None`: no context.
-#[cfg(feature = "cells-flow")]
+#[cfg(feature = "cells-ap")]
 fn cells_ap(
     pcm: &[i16],
     ctx: Option<mfsk_core::ft8::decode_block::ApContext>,
@@ -508,7 +508,7 @@ fn cells_ap(
 }
 
 /// `cellsap`: AWGN band, the reply at the partner's frequency: the cells window without the context, with it, and the false accepts (noise-only slots with it).
-#[cfg(feature = "cells-flow")]
+#[cfg(feature = "cells-ap")]
 fn cellsap(trials: u64, phantom_slots: u64) {
     use mfsk_core::ft8::decode_block::{ApContext, ApStage};
     let amp = 6_000.0f32;
@@ -576,13 +576,13 @@ fn cellsap(trials: u64, phantom_slots: u64) {
     }
     let _ = count;
 }
-#[cfg(not(feature = "cells-flow"))]
+#[cfg(not(feature = "cells-ap"))]
 fn cellsap(_: u64, _: u64) {}
 
 /// `a8cells`: a noncoherent list decision on the cells (research, PI3_JT9_GAP.md 26): the hypotheses of the stage (the replies a8 would try), scored by the share of each
 /// symbol's energy on the expected tone, summed over the 79 symbols, the best over places around the partner (+-3 bins, +-5 rows). The threshold is the largest score of
 /// `cal` noise slots (it is measured, the cells are not a8's iid exponentials); then the false accepts in `fa` other noise slots, and the hits against the AP passes on the same slots.
-#[cfg(feature = "cells-flow")]
+#[cfg(feature = "cells-ap")]
 fn a8cells(trials: u64, cal: u64, fa: u64) {
     use mfsk_core::engine::dsp::resample::resample_to_8k;
     use mfsk_core::engine::source::SliceSource;
@@ -1015,7 +1015,7 @@ fn a8cells(trials: u64, cal: u64, fa: u64) {
         a as f64 / n as f64 / 1e6
     );
 }
-#[cfg(not(feature = "cells-flow"))]
+#[cfg(not(feature = "cells-ap"))]
 fn a8cells(_: u64, _: u64, _: u64) {}
 
 fn main() {

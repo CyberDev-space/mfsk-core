@@ -130,10 +130,178 @@ fn interp_to(target: u32, len: usize, src_rate: u32, x: impl Fn(usize) -> f64) -
     out
 }
 
+/// Up by `L`, low-pass, down by `M` (`target / src_rate = L / M` in lowest terms, `L` 2..=4): the polyphase form, so only the taps that meet a
+/// source sample are summed. The low-pass is designed at `src_rate x L` to the target's specification (`antialias_taps`'s pass and stop, **60 dB**); the output keeps
+/// the delay of `antialias_taps`' causal filter (DTs unchanged, `twelve_to_eight_khz_keeps_the_delay`; measured with the delay moved by 0.7 ms either way, the
+/// FT4 8 kHz golden decodes 9, 10 or 11 of 14: a slot that close to the grid is not evidence either way). Used where the linear interpolation is wrong: from 12 kHz to 8 kHz (`L / M = 2 / 3`) half of the interpolated samples are the mean of two
+/// neighbours, a gain of `cos(pi f / 12 000)` on every other sample, which puts an image of each signal at `4 000 - f` (-20 dB for a station at 2.5 kHz)
+/// that no subtraction of that signal at 8 kHz removes. Measured on the 60 slots of the FT8 cells flow (2026-12-04, against `jt9`'s 1 458; `FT8_REPLY_TIMELINE.md` section 8.8):
+/// `p0_window` 978 -> 1 012, two passes of subtraction with the OSD 1 203 -> 1 239, on a Pi Zero 2 W in the stream 1 219 -> 1 253; 48 kHz audio taken to 8 kHz
+/// (6 : 1, no interpolation) gives 1 009 / 1 240 and never had the images. The cost: 166 ms a 15 s slot on a Pi Zero 2 W (one core) against 99.
+/// **Only from 12 kHz** (`to_rate`): the other rates this form would take (20, 22, 36, 44 kHz ...) are not measured. The streaming
+/// [`LinearResamplerI16To8k`] still interpolates, and from 12 kHz (the CoreS3's UAC stream) it still has the images.
+fn rational_to(
+    l: usize,
+    m: usize,
+    target: u32,
+    len: usize,
+    src_rate: u32,
+    raw: impl Fn(usize) -> f64,
+) -> Vec<f64> {
+    let (h, half, lag) = rational_design(l, target, src_rate);
+    let ntaps = h.len();
+    let out_len = (len * l).div_ceil(m);
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        // output `i` is upsampled sample `i m`; tap `k` reads upsampled sample `i m + half - k`, a source sample when it is a multiple of `l`
+        let c = (i * m) as i64 + half - lag;
+        let first = c.rem_euclid(l as i64);
+        let mut acc = 0.0;
+        let mut k = first;
+        while k < ntaps as i64 {
+            let j = (c - k) / l as i64;
+            if j >= 0 && (j as usize) < len {
+                acc += f64::from(h[k as usize]) * raw(j as usize);
+            }
+            k += l as i64;
+        }
+        out.push(acc * l as f64);
+    }
+    out
+}
+
+/// [`rational_to`]'s low-pass at `src_rate x l` for `target`, and the two offsets that place its output: `half` (the filter's centre, in upsampled samples) and `lag` (the delay
+/// kept from `antialias_taps`' causal filter, in upsampled samples). One design for the batch form and the streaming [`Polyphase12To8k`].
+fn rational_design(l: usize, target: u32, src_rate: u32) -> (Vec<f32>, i64, i64) {
+    let fs_up = f64::from(src_rate) * l as f64;
+    let (pass, stop) = match target {
+        8_000 => (3_200.0, 4_000.0),
+        _ => (4_500.0, 6_000.0),
+    };
+    let (ntaps, beta) = super::fir_decimate::kaiser_order(60.0, (stop - pass) / fs_up);
+    let h = super::fir_decimate::design_lowpass_kaiser(ntaps, (pass + stop) / 2.0 / fs_up, beta);
+    let half = (ntaps - 1) as i64 / 2;
+    // the output lags as `antialias_taps`' causal low-pass made it lag ((its taps - 1) / 2 source samples, 1.42 ms from 12 kHz), so a decode's DT is what it was;
+    // its length is `kaiser_order`'s at `antialias_taps`' specification (40 dB at the source rate), not designed again
+    let fs = f64::from(src_rate);
+    let old_taps = super::fir_decimate::kaiser_order(40.0, (stop - pass) / fs).0;
+    let lag = (old_taps as i64 - 1) / 2 * l as i64;
+    (h, half, lag)
+}
+
+/// 12 kHz to 8 kHz **as the samples arrive**: [`resample_to_8k`]'s polyphase low-pass from 12 kHz (up 2, 60 dB, down 3, the same design and delay: `rational_design`),
+/// for a stream (the CoreS3's 12 kHz UAC audio, `mfsk-serve`'s live slicer) in place of [`LinearResamplerI16To8k`], whose linear interpolation puts an image of each signal at
+/// `4 000 - f` (`FT8_REPLY_TIMELINE.md` 8.8: about 3 % of the cells flow's decodes). The sum is in `f32` (the batch form's is `f64`: the outputs agree to one count in `i16`), an
+/// output is made once every source sample its taps read has arrived, and the history it keeps is the filter's span (about 55 source samples).
+#[derive(Clone, Debug)]
+pub struct Polyphase12To8k {
+    h: Vec<f32>,
+    half: i64,
+    lag: i64,
+    /// source samples from index `base` on
+    x: Vec<f32>,
+    base: u64,
+    /// source samples received, and the next output's index
+    n: u64,
+    i: u64,
+    /// outputs made that [`Self::process`]'s `dst` had no room for, given first next time
+    pending: Vec<i16>,
+}
+
+impl Default for Polyphase12To8k {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Polyphase12To8k {
+    /// A resampler from 12 000 Hz to 8 000 Hz.
+    pub fn new() -> Self {
+        let (h, half, lag) = rational_design(2, 8_000, 12_000);
+        Self {
+            h,
+            half,
+            lag,
+            x: Vec::new(),
+            base: 0,
+            n: 0,
+            i: 0,
+            pending: Vec::new(),
+        }
+    }
+
+    /// The source samples `src` (f32, any scale) in, the outputs that are complete out to `out` (appended). Returns how many were appended.
+    pub fn push_f32(&mut self, src: &[f32], out: &mut Vec<f32>) -> usize {
+        self.x.extend_from_slice(src);
+        self.n += src.len() as u64;
+        let ntaps = self.h.len() as i64;
+        let before = out.len();
+        loop {
+            // output `i` is upsampled sample `3 i`; tap `k` reads upsampled sample `c - k`, a source sample `(c - k) / 2` when even
+            let c = 3 * self.i as i64 + self.half - self.lag;
+            let first = c.rem_euclid(2);
+            let j_last = (c - first) / 2;
+            if j_last >= self.n as i64 {
+                break;
+            }
+            let mut acc = 0.0f32;
+            let mut k = first;
+            while k < ntaps {
+                let j = (c - k) / 2;
+                if j >= self.base as i64 {
+                    acc += self.h[k as usize] * self.x[(j - self.base as i64) as usize];
+                }
+                k += 2;
+            }
+            out.push(acc * 2.0);
+            self.i += 1;
+        }
+        // keep from the first source sample the next output reads
+        let c = 3 * self.i as i64 + self.half - self.lag;
+        let keep = ((c - (ntaps - 1)).div_euclid(2)).max(self.base as i64) as u64;
+        let drop = (keep - self.base).min(self.x.len() as u64) as usize;
+        self.x.drain(..drop);
+        self.base += drop as u64;
+        out.len() - before
+    }
+
+    /// [`Self::push_f32`] for `i16` audio, rounded back to `i16`: the shape of [`LinearResamplerI16To8k::process`] (`(consumed, produced)`), the whole of `src` consumed and the
+    /// outputs that fit in `dst` written (the rest are kept and given first next call). It makes two `Vec`s a call (the `f32` input and output): a board that streams
+    /// chunks without allocating calls [`Self::push_f32`] with buffers of its own.
+    pub fn process(&mut self, src: &[i16], dst: &mut [i16]) -> (usize, usize) {
+        let mut tmp = Vec::with_capacity(self.max_output_for(src.len()));
+        let x: Vec<f32> = src.iter().map(|&v| v as f32).collect();
+        self.push_f32(&x, &mut tmp);
+        self.pending.extend(
+            tmp.iter()
+                .map(|v| num_traits::Float::round(*v).clamp(-32_768.0, 32_767.0) as i16),
+        );
+        let n = self.pending.len().min(dst.len());
+        dst[..n].copy_from_slice(&self.pending[..n]);
+        self.pending.drain(..n);
+        (src.len(), n)
+    }
+
+    /// The most outputs a call with `src_len` more source samples can give (those kept from before included).
+    pub fn max_output_for(&self, src_len: usize) -> usize {
+        ((self.n + src_len as u64) * 2 / 3 + 1).saturating_sub(self.i) as usize + self.pending.len()
+    }
+}
+
+const fn gcd(a: u32, b: u32) -> u32 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
 /// `interp_to` over `raw`, through the anti-alias low-pass when
 /// `src_rate` needs one. The filter is evaluated only at the source
-/// samples the interpolation reads.
+/// samples the interpolation reads. 12 kHz to 8 kHz goes through [`rational_to`] instead.
 fn to_rate(target: u32, len: usize, src_rate: u32, raw: impl Fn(usize) -> f64) -> Vec<f64> {
+    let g = gcd(target, src_rate);
+    let (l, m) = ((target / g) as usize, (src_rate / g) as usize);
+    // only 12 kHz to 8 kHz: the other ratios this form would take (16 -> 12, 44 -> 8 kHz ...) are not measured
+    if target == 8_000 && src_rate == 12_000 {
+        return rational_to(l, m, target, len, src_rate, raw);
+    }
     match antialias_taps(src_rate, target) {
         None => interp_to(target, len, src_rate, raw),
         Some(h) => interp_to(target, len, src_rate, |n| {
@@ -481,7 +649,9 @@ impl LinearResamplerI16To8k {
     }
 }
 
-/// Resample `samples` from `src_rate` Hz to 8 000 Hz: the anti-alias low-pass above 8 kHz (pass 3 200 Hz, stop 4 000 Hz, 40 dB), then linear interpolation.
+/// Resample `samples` from `src_rate` Hz to 8 000 Hz: the anti-alias low-pass above 8 kHz (pass 3 200 Hz, stop 4 000 Hz, 40 dB), then linear interpolation; from
+/// 12 kHz a polyphase low-pass instead (up 2, 60 dB, down 3; the same delay), which puts no image of a signal at `4 000 - f` as the interpolation did (since
+/// 2026-12-04; [`LinearResamplerI16To8k`] still interpolates).
 pub fn resample_to_8k(samples: &[i16], src_rate: u32) -> Vec<i16> {
     to_rate(8_000, samples.len(), src_rate, |n| samples[n] as f64)
         .into_iter()
@@ -492,6 +662,53 @@ pub fn resample_to_8k(samples: &[i16], src_rate: u32) -> Vec<i16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stream gives the batch form's samples (to one count: `f32` against `f64` sums) in chunks of any size, across the chunks' joins, and when `dst` has too little room.
+    /// **Fails if** the history across a join is lost, an output that did not fit is dropped, or the design or delay differs from [`resample_to_8k`]'s.
+    #[test]
+    fn the_stream_is_the_batch_resampler() {
+        let x: Vec<i16> = (0..36_000u32)
+            .map(|n| {
+                let t = n as f32 / 12_000.0;
+                (6_000.0 * num_traits::Float::sin(2.0 * core::f32::consts::PI * 1_234.5 * t)
+                    + 4_000.0
+                        * num_traits::Float::sin(2.0 * core::f32::consts::PI * 2_871.0 * t + 0.3))
+                    as i16
+                    + ((n.wrapping_mul(2_654_435_761) >> 20) as i16 & 0x3ff)
+                    - 512
+            })
+            .collect();
+        let batch = resample_to_8k(&x, 12_000);
+        for chunk in [1usize, 7, 240, 1_200, 4_001] {
+            let mut r = Polyphase12To8k::new();
+            let mut got: Vec<i16> = Vec::new();
+            for (ci, c) in x.chunks(chunk).enumerate() {
+                // every third call with too little room: the rest must come out next time
+                let room = if ci % 3 == 1 {
+                    r.max_output_for(c.len()) / 2
+                } else {
+                    r.max_output_for(c.len())
+                };
+                let mut d = vec![0i16; room];
+                let (used, n) = r.process(c, &mut d);
+                assert_eq!(used, c.len());
+                got.extend_from_slice(&d[..n]);
+            }
+            // the batch form pads the end with zeros; the stream waits for samples: compare what the stream made
+            assert!(
+                got.len() + 40 >= batch.len() && got.len() <= batch.len(),
+                "chunk {chunk}: {} of {}",
+                got.len(),
+                batch.len()
+            );
+            for (i, (a, b)) in got.iter().zip(&batch).enumerate() {
+                assert!(
+                    (*a as i32 - *b as i32).abs() <= 1,
+                    "chunk {chunk}, sample {i}: stream {a}, batch {b}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn passthrough_at_12k() {
@@ -575,6 +792,70 @@ mod tests {
         let tail = &y[1_000..y.len() - 10];
         let p_out = tail.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / tail.len() as f64;
         10.0 * (p_out / (amp * amp / 2.0)).log10()
+    }
+
+    /// 12 kHz to 8 kHz leaves no image: a tone at `f` comes out at `f` with its level, and nothing at `4 000 - f` (the linear interpolation put one there,
+    /// -20 dB under a tone at 2.5 kHz). **Fails if** the level moves by more than 0.5 dB at 500-3 000 Hz, or the image is not 55 dB down. The DFT bin of each,
+    /// over 1 s past the filter's edge.
+    #[test]
+    fn twelve_to_eight_khz_keeps_the_tone_and_puts_no_image() {
+        let bin = |y: &[i16], f: f64| -> f64 {
+            let (mut re, mut im) = (0.0, 0.0);
+            for (i, &v) in y.iter().enumerate() {
+                let p = core::f64::consts::TAU * f * i as f64 / 8_000.0;
+                re += f64::from(v) * p.cos();
+                im += f64::from(v) * p.sin();
+            }
+            2.0 * (re * re + im * im).sqrt() / y.len() as f64
+        };
+        let amp = 10_000.0;
+        // not 2 000 Hz, whose image is itself
+        for f in [500.0, 1_000.0, 1_500.0, 2_500.0, 3_000.0] {
+            let x: Vec<i16> = (0..36_000)
+                .map(|i| {
+                    (amp * (core::f64::consts::TAU * f * i as f64 / 12_000.0).sin()).round() as i16
+                })
+                .collect();
+            let y = resample_to_8k(&x, 12_000);
+            let y = &y[4_000..12_000];
+            let level = 20.0 * (bin(y, f) / amp).log10();
+            let image = 20.0 * (bin(y, 4_000.0 - f) / amp).log10();
+            assert!(level.abs() < 0.5, "{f} Hz: {level:.2} dB");
+            assert!(
+                image < -55.0,
+                "{f} Hz: the image at {} Hz is {image:.1} dB",
+                4_000.0 - f
+            );
+        }
+    }
+
+    /// 12 kHz to 8 kHz keeps the old path's delay (17 source samples, `antialias_taps`' causal filter of 35 taps): a tone's phase at the output is the input's
+    /// 17 / 12 000 s earlier, so a decode's DT does not move. **Fails if** the phase is more than 0.02 turn off at 500-3 000 Hz (a sign error in the lag shifts
+    /// it by 2.8 ms: 1.4 turns at 500 Hz).
+    #[test]
+    fn twelve_to_eight_khz_keeps_the_delay() {
+        for f in [500.0, 1_000.0, 2_500.0, 3_000.0] {
+            let x: Vec<i16> = (0..36_000)
+                .map(|i| {
+                    (10_000.0 * (core::f64::consts::TAU * f * i as f64 / 12_000.0).sin()).round()
+                        as i16
+                })
+                .collect();
+            let y = resample_to_8k(&x, 12_000);
+            // the output against the input delayed by 17 / 12 000 s, as a complex correlation: its phase is the delay's error
+            let (mut re, mut im) = (0.0, 0.0);
+            for (i, &v) in y.iter().enumerate().take(12_000).skip(4_000) {
+                let t = i as f64 / 8_000.0 - 17.0 / 12_000.0;
+                let p = core::f64::consts::TAU * f * t;
+                re += f64::from(v) * p.sin();
+                im += f64::from(v) * p.cos();
+            }
+            let turns = im.atan2(re) / core::f64::consts::TAU;
+            assert!(
+                turns.abs() < 0.02,
+                "{f} Hz: {turns:.3} turn off the old delay"
+            );
+        }
     }
 
     /// #576: above 12 kHz the input must not fold into the band. A tone at

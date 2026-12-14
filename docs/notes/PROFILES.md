@@ -5,23 +5,166 @@ It is **not** a performance claim. Only the ESP32-S3 (CoreS3) has been measured 
 there is no Cortex-A9, Raspberry Pi 3B or Pi 4+ here, so no figure below for those classes is a measurement, and none should be quoted as one. Where a cell says "not built" or "to measure", that is the work this note
 exists to plan. Normative rules stay in `CLAUDE.md`; WSJT-X remains the reference (principle 1): every divergence below is an *option*, off by default, marked in code and in Issue #766.
 
+**The labels changed on 2026-12-06: read section 0's first paragraph before any "P0" or "P1" below.**
+
 ## 0. Update 2026-12-01: three classes, and the reply deadline
+
+**Labels (owner, 2026-12-06): by what fits.** **P0** = the boards without PSRAM, which run the window path alone: the **RP2350 Pico 2 W** (2 x 150 MHz, 520 KB;
+the QSO context fits) and **ICAP's Cortex-A9** (an IC-705 app: 80 KiB code window, 240 KB data; IC-9700 76 KiB / 296 KB; the window path's heap peak 223 KB
+fits, its code `ft8win` 59.1 KB without the AP is about 5 KB over the 54 KB a decoder has beside the app's C shell, `ICAP_FIT.md`; FT4's `ft4c8` 53.8 KB fits).
+Preset `CellsOptions::p0_window()` (30 candidates; 1 012 of the 60 slots' 1 458). **P1** = the **CoreS3** (ESP32-S3, 2 x 240 MHz, 8 MB PSRAM: the slot's audio
+for the late SIC): `p1_window()` (24 candidates; 985) before the reply deadline and `p1_late()` (two SIC passes; 1 217) after the slot. **P2** = the Pi Zero 2 W
+(`p2_late`; 1 293), **P3** = Pi 4 and later (faithful), as before. P0 and P1 are class 1 (MCU) below; FT4's presets (`Ft4CellsOptions::p0` / `p0_for`) are one
+configuration for both (ICAP at 8 kHz, the CoreS3 at 12 kHz). **Before 2026-12-06** "P0" in this note and the others meant the CoreS3 (and the classic ESP32,
+"P0-lite"), "P1" a Cortex-A9 class dissolved on 2026-12-01; the dated records keep their words. `CellsOptions::p0_late()` is the deprecated name of `p1_late()`.
 
 **Three classes** (owner's decision, 2026-12-01). The four profiles of section 1 stay below as the history of how they were reached; where they disagree with this section, this section holds.
 
 | class | was | hardware (floor first) | build | decoder |
 |---|---|---|---|---|
-| **1. MCU** | P0, P0-lite, and the P1 once pictured as a Cortex-A9 without Linux | ESP32-S3 (CoreS3, **measured**); RP2350 (Pico 2: 520 KB SRAM, no PSRAM; **Pimoroni Pico Plus 2: 8 MiB PSRAM**); Teensy 4.1 | `no_std` (`alloc` + `fft-extern`) | the **cells flow**: window path (72 % of the references; Cortex-M33 under QEMU, `embedded-poc/rp2350-qemu`: **280 KB peak heap** with the producer fed a sliding window, 514 KB with the whole slot held), late path (85.7 %; needs the audio, so PSRAM on a board with 520 KB) |
-| **2. Small Linux** | P2 | **Raspberry Pi Zero 2 W** (4 x Cortex-A53 1 GHz, 512 MB) as the floor; Pi 3B | std, **64-bit OS** (faithful's instruction count is 2.7 times lower than on 32-bit armv7) | faithful `Decoder<Ft8>`; for a reply, the cells window path |
+| **1. MCU** | P0 (RP2350, ICAP's A9) and P1 (CoreS3) since 2026-12-06; before: P0 (the CoreS3), P0-lite, and the P1 once pictured as a Cortex-A9 without Linux | ESP32-S3 (CoreS3, **measured**); RP2350 (Pico 2: 520 KB SRAM, no PSRAM; **Pimoroni Pico Plus 2: 8 MiB PSRAM**); Teensy 4.1 | `no_std` (`alloc` + `fft-extern`) | the **cells flow**: window path (72 % of the references; Cortex-M33 under QEMU, `embedded-poc/rp2350-qemu`: **280 KB peak heap** with the producer fed a sliding window, 514 KB with the whole slot held), late path (85.7 %; needs the audio, so PSRAM on a board with 520 KB) |
+| **2. Small Linux** | P2 | **Raspberry Pi Zero 2 W** (4 x Cortex-A53 1 GHz, 512 MB) as the floor; Pi 3B | std, **64-bit OS** (faithful's instruction count is 2.7 times lower than on 32-bit armv7) | the **cells flow alone** (no faithful pass, no hybrid): the SIC (the OSD at once) started at 14.0 s on a copy of the store, the tail after the slot's end, the QSO-context AP pass; **measured on a Zero 2 W, 2026-12-04** (`FT8_REPLY_TIMELINE.md` sections 6-8) |
 | **3. Large Linux** | P3 | Pi 4 and later | std, 64-bit OS | faithful, up to Deep |
 
 Why P1 dissolves: the cells flow's options are bit-defined, so its window path decodes the same rows on an RP2350 as on an ESP32-S3 (72 %, 85.7 % with the late path): the two differ in **speed and memory**, not in recall; and a Cortex-A9 with Linux is not a target (ICAP, the A9 with 240 KiB inside an IC-705, is an exception).
 **Measured 2026-12-01** (details and logs: `embedded-poc/rp2350-qemu/README.md`, `FT8_WINDOW_AND_COARSE_DESIGN.md` section 36h). *RP2350 (Cortex-M33 under QEMU, no board, instructions only):* the window path over 64 real slots is **175 M instructions median (208 M worst), peak heap 295 KB** with the producer fed a sliding window (`CellsProducer::advance_window`), the decodes those of the host's flow; the late path is **488 M median, 624 KB peak**, so it **does not fit 520 KB** and wants PSRAM. At the assumed 0.12-0.17 G instr/s the work after the signals' end is 0.7-1.3 s of the 1.86 s before the slot's boundary; cycles per instruction are not known (the Cortex-M33 TRM has no per-instruction table). *CoreS3 (board, the looped `qso3_busy`):* the decodes reach the QSO logic **230 ms after the slot's end, 396 ms at the start of that day** (the decode log after the hand-off, the SNR baseline summed during the reception, the emit's search and the ready decodes shared with core 1), the same decodes, at the price of 4 of 939 window-path hits (-0.4 %: every range of the search is scored at 174 rows); the late path's subtraction 3.83 -> 3.44 s.
 The recall each board reaches by the boundary and after it, the instruction counts (x86, Apple M5, 32-bit ARM under QEMU) and the estimate that joins them: `P1_P2_DECODER_DESIGN.md` section 0.
 
+**Update 2026-12-05: the RP2350 measured on a Pico 2 W** (150 MHz, code in flash through the 16 KB XIP cache, the slot `qso3_busy` at 8 kHz in flash, fed in 100 ms blocks to `CellsProducer::advance_window`; `p0_window`; TIMER0;
+`embedded-poc/rp2350-pico`, logs in its `logs/`; every configuration run at least twice in one boot, repeats within a few ms):
+
+| | one core | two cores |
+|---|---:|---:|
+| the producer, during the reception | 545 ms in all, at most 6.1 ms per 100 ms block (6 % of a core) | (core 0) |
+| **work after the producer** (search, candidates, OSD pass): window path | **1.02 s** (search 262, BP 589, OSD 169 ms) | **0.67 s** (search 144, BP 411, OSD 111 ms) |
+| the same with the QSO partner pass (`decode_partner`, context only on the pass) | 1.34 s (pass 339 ms) | 0.86 s (the pass on core 0 while core 1 takes candidates) |
+| the same with the QSO context also in the rounds | 1.63 s (BP 870 ms) | not run |
+| peak heap | 221 KB | 227-232 KB |
+
+- **The decodes are the QEMU build's** (12 rows, 11 messages; 13 with the partner `K1JT HA5WA 73` at -19.6 dB), and the same on one core and two (message sets compared run by run).
+- Throughput: QEMU's 197 M instructions in 1.68 s, about **0.12 G instr/s (0.78 instructions a cycle)**: the low end of the assumption above.
+- **The XIP cache is not the limit on one core**: after the producer 0.15 % of the fetches miss (162 000), a miss costs about 350 ns (`EBh` quad read at clkdiv 3, 50 MHz; 376 ns against 28 ns for SRAM, a read per 8-byte line): about 57 ms, under 6 %.
+- **Two cores from flash: 1.55 x, not 2.** Each core is slower when both run (the partner pass 338 -> 461 ms, a candidate about 19 -> 27 ms), with more XIP misses (165 000 -> 218 000-262 000).
+- **The cause is the XIP: with the library's code in SRAM, two cores give 1.87 x.** `PICO_RAMFUNC=1` links mfsk-core's functions and read-only data, microfft and the front end's FFT (139 KB) into SRAM (copied from flash at boot; heap arena 290 KB, core 0's stack about 50 KB). Misses after the producer 2 700-15 000.
+
+  | work after the producer | flash, 1 core | SRAM, 1 core | flash, 2 cores | **SRAM, 2 cores** |
+  |---|---:|---:|---:|---:|
+  | window path | 1.03 s | 0.94 s | 0.67 s | **0.505 s** |
+  | with the QSO partner pass | 1.34 s | 1.25 s | 0.86 s | **0.67 s** |
+
+  One core gains 9 % (BP 589 -> 528 ms, OSD 169 -> 144 ms; the search stays at 269 ms), more than the misses' count times 350 ns predicted (6 %). On two cores the partner pass costs 329 ms against 310 alone (+6 %, against +36 % from flash). The decodes do not change.
+- ~~Against the 1.86 s from the signals' end (13.14 s) to the boundary: two cores leave about 1.35 s.~~ **Corrected 2026-12-06**: that sum assumed the decode starts at the
+  signals' end, as an emit would; this bench decodes after the whole slot has been produced (no emit). The board with an emit is the Wi-Fi prototype below: its decodes
+  are out 0.16-0.28 s before the boundary at the median.
+- **The Pico is a QSO terminal, not a skimmer** (owner, 2026-12-05). The band baseband's whole-band SIC (`band_bb`, method C of `MIDRANGE_EMBEDDED_EVAL.md`) was run on the board for the record: the host's 19 decodes, peak heap 338 KB, but **98 s for three passes** (a pass: the 960-point FFT 22 s, done again for each of the 16 coarse bands, 3.7 ms each with the firmware's plain mixed-radix FFT; the subtraction 7.3 s for 14 signals): not a reply-deadline path.
+- **A targeted SIC fits (2026-12-05)**: the QSO partner's reply beside a strong signal is decoded only after the neighbour is subtracted (no SIC: 0 hits), and the
+  whole-band late path does not fit. The board subtracts only the window's decodes within 60 Hz of the partner, from a 1 kHz baseband round the partner made
+  during the reception (`NbBuilder`, 65 taps, 60 KB) and read back as 8 kHz audio for the SIC's later passes (`SicScratch::gain_shift` keeps the store's scale),
+  decodes the later rounds within 25 Hz of the partner (with the QSO context), and splits its own 2560-point FFT over the two cores while the SIC runs. Host,
+  this numeric path (`ap_busy_cells`, `NB_BOARD`): the reply 25 Hz from the strongest signal, `RR73` 23 and `-15` 18 hits of 450 / 470 (whole-band SIC 24 / 18),
+  no false accept in 360 slots. Board, `qso3_busy`, the partner's context at 2597 Hz (25 Hz from W1FC), an injected `RR73` (`PICO_INJECT`): **1.70-1.72 s after
+  the signals' end** (window and the partner pass on the original store about 1.0 s, the SIC 0.72 s: read back 238 ms, FFT 168 ms, rounds 4 ms), peak heap
+  366 KB (arena 420 KB, the hot loops in SRAM 15 KB), stacks 37 / 17 KB. At amplitudes 120 and 70 the reply is decoded in the two-core runs (with the SIC) and
+  not in the one-core runs (without it). The margin is about 0.15 s at DT = 0. Dropped after a board run: the partner pass on the residual store (about 1 s
+  there, one hit of 470 on the host) and decoding every candidate near the subtracted signal (1.47 s of rounds). Logs: `embedded-poc/rp2350-pico/logs/inj*_r25_*`.
+- **Not measured**: other slots (one recording only), a live audio input (the slot is read from flash), the whole-band late path (does not fit 520 KB), a clock
+  above 150 MHz.
+
+**Update 2026-12-06: the RP2350 on live IQ (`embedded-poc/rp2350-wifi`):** a SpyServer's IQ over Wi-Fi, `IqReceiver` straight to 8 kHz, the
+cells flow on two cores: the emit at 174 rows (`EMIT_ROWS`; core 1 searches, both cores decode the ready candidates), the tail decodes the emit's not-ready list (the
+CoreS3's tail, no second search), the OSD capped at 6, the QSO context on core 1's rounds, the partner pass in the tail only when the partner was not heard. Decoder work
+on recorded slots replayed from flash (`BENCH`, `docs/notes/EMBEDDED_WORKFLOW.md`, "Developing a decoder on a board"):
+- **The board decodes what the host decodes** on the same audio: 178 against the host's 172 of `jt9`'s 270 (10 slots); on a recorded 7041 kHz IQ replayed over Wi-Fi
+  392 against 395 of 508 (22 slots; the Zero 2 W with its SIC 500 of 540 on the same IQ). Live 7074 kHz (quiet at noon): 20 = 20.
+- **Times** (bench / IQ replay / live): emit -0.23 / -0.16 / -0.28 s median, all before the boundary; tail +0.27 / +0.45 / +0.51 s median (the IQ's own latency in the
+  last two). **Heap** arena 380 KB: 331-339 KB between slots, peak 361-372 KB (the emit); the callsign table at 64 entries (1.8 KB; 256 left 8 KB) and nothing
+  allocated per slot but bounded temporaries. Stacks: core 1 22-27 of 32 KB, core 0 29 of 36 KB (`MSPLIM` guard on both).
+- **The QSO context** (partner injected at -18..-24 dB, `jt9`-calibrated): the partner in the same slots as the host predicts, at the emit, -24 dB only with the context
+  (the RR73 lock in the rounds; the rung needs its OSD). Its cost: one heavy slot in 10 (many failing candidates near the partner) had its emit +0.09 s after the boundary;
+  kept (owner). The partner pass at the emit (260-280 ms where the partner is absent) put 3 of 10 emits past the boundary: moved to the tail.
+- **The blind-CQ rung does not fit**: on both cores the emit went 0.65 -> 1.44 s and 28 of 79 slots were dropped; in the tail only it decoded nothing in 80 slots.
+- **Time varies between builds of the same code**: the bench's emit took 765 / 652 / 1 006 ms (slots 1-3, one build) and 878 / 766 / 1 135 ms (a later build whose
+  changes do not touch core 1's work; the decodes identical). The XIP cache counters (now in the report): 310 000-500 000 misses an emit, at the measured 350 ns
+  about 0.11-0.18 s (15 % of the emit), 0.3 % of the accesses. That is not the whole 110 ms difference unless the earlier build missed almost never (it had no
+  counters); the rest is **not explained**. Kept as it is (owner): the Wi-Fi builds' emits were all before the boundary (-0.004 s and -0.007 s at most). The hot
+  code in SRAM (`rp2350-pico`'s 15 KB of loops) would take the misses out, and needs SRAM this build does not have spare: a design item of its own.
+- Live 7041 kHz (busy, daytime, 47 slots, after the review fixes): the board 492 of `jt9`'s 562, the host's cells 494, 0 not in `jt9`'s list (hashed calls compared
+  as `<...>`: the board learns them across slots, `jt9` on one slot's WAV cannot); emit -0.17 s median, -0.007 s at most; heap peak 365 KB. SNTP again after 605 s:
+  the offset moved +2.3 ms, the crystal +3.9 ppm (14 ms an hour).
+- **No targeted SIC on the Pico 2 W (owner, 2026-12-06)**: it does not fit beside Wi-Fi and the IQ front end. The heap (380 KB of the 512 KB; `.bss` also holds
+  core 1's 32 KB stack, the 16 KB log pipe and the 16 KB TCP receive buffer, and core 0's ~35 KB stack is the rest) is 365 KB live at the emit and 338 KB at the
+  tail's start; the SIC needs the narrow band round the partner live the whole slot (60 KB), `SicStorage` (39 KB, 32 of them the residual ring of 8 192 `f32`) and
+  about 47 KB more at its peak (the 2560-point FFT's 20 KB, the cells made again; `rp2350-pico/logs/heap_tsic_20261205_234617.log`: 315 -> 354 -> 401 KB): about
+  45 KB short at the emit and 100 KB at the SIC. Had it fitted, its 0.72 s after the tail ends about 1.1 s after the boundary, past the reply deadline. **The Pico
+  2 W's QSO limit** is therefore the context: a reply in a free spot to -24 dB, one 25 Hz from the strongest signal of the slot rarely (`RR73` at -16 dB 19 % with the
+  context alone, 8.10's table; the targeted SIC on the host model: 23 of 450 trials over -16..-24 dB, the whole-band SIC 24). The targeted SIC stays the `rp2350-pico` bench's (no Wi-Fi, arena 420 KB)
+  and an option for a board with PSRAM (Pimoroni Pico Plus 2).
+- Not measured: a long run.
+- **The IC-705's own audio over its network remote (`source icom`, same day)**: 8 kHz PCM straight to the slotter, no IQ front end: emit -356 ms median
+  (-234 at worst), tail +351 ms, heap peak 346 KB (20 KB under the IQ's); the frequency and mode set over CI-V when asked. Transmitting through the same
+  protocol (host client) and what it showed: `docs/notes/IC705_NETWORK_REMOTE.md`.
+
+**Update 2026-12-07: FT4 on the RP2350 (P0, `embedded-poc/rp2350-wifi/src/ft4.rs`).** The library's FT4 cells flow at 8 kHz (`Ft4Rate::Hz8000`,
+`p0_for`), modelled first on the host (`mfsk-core/examples/pico_ft4.rs`: the board's slot buffer, producer, periodogram and worker made once; the same
+decodes as `decode_slot_at` on 250 `ft4_mult` scenes and the WSJT-X sample, 2 384 of their 3 624, none outside the truth; closing the capture at 6.775 s
+as the CoreS3 does decodes the same as 7.5 s; heap peak 268 KB). On the board, both cores dealing the 30 candidates through one counter (core 0 between
+its network messages), the slot switched at run time (`proto ft4`, `rx.rs`: one protocol's memory at a time):
+
+| input | decodes | after the capture's close (median / max) | heap peak | core 0 stack |
+|---|---|---|---|---|
+| 8 recorded slots from flash (`BENCH`, no Wi-Fi), one core | 84 of 7 slots (host 85) | 1.47 / 2.37 s | 311 KB | 4 KB |
+| the same, two cores | 96 of 8 (host 97), none dropped | 0.67 / 1.20 s | 339 KB | 23.8 KB |
+| 14 synthesized slots over Wi-Fi (`synth_iq.py` + `spy_replay.py`), 30 candidates | 143 of 205, all in the truth | 1.06 / 1.46 s | 362 KB | 27.3 of 33.2 KB |
+| the same, 24 candidates (`ft4cand 24`) | 138 | 0.89 / 1.43 s | 362 KB | |
+| the same, 20 candidates | 134 | 0.72 / 1.11 s | 362 KB | |
+
+A candidate was 41 ms at first, 19 of them the refinement's ~1 000 `cosf` / `sinf` (double precision in software on the M33): the library now makes its
+coarse grid once (bit for bit the same results, CHANGELOG). The CoreS3's budget (1 025 ms after the close) is met by 6, 11 and 12 of the 14 slots at 30,
+24 and 20 candidates; the count stays 30 until FT4's transmitter sets the deadline. On air: one real station decoded (7 047.5 kHz); our own FT4 frames
+into the dummy load did not leave the radio (PTT answered, ALC 0, Po 4: the radio's state, not checked yet).
+
+**Update 2026-12-06: the CoreS3 (P1) onto the same named parts.** `m5stack-cores3-app/src/cells_pipeline.rs` and `cells_sic.rs` now take the library's
+`CellsOptions::p1_window()` (then named `p0_window_esp32s3`), `options.search()`, `EMIT_ROWS` (the `MFSK_EMIT_ROWS` knob kept) and `ApContext::rows_needed` in place of literals that equalled
+them, and **12 -> 8 kHz through `Polyphase12To8k`** in place of `LinearResamplerI16To8k` (the images at `4000 - f`, `FT8_REPLY_TIMELINE.md` 8.8), its buffers kept
+by the task (a chunk's are over 2 KB: PSRAM). On the board (decode mode, `qso3_busy` looped, 6 slots each, logs `p0u_a_head_*`, `p0u_c_poly_*`): every decode of
+before in every slot, plus `W0RSJ EA3BMU RR73` (`jt9`'s, -16 dB, 400 Hz) in 5 of 6 slots; done 190-215 ms after the end (217-225 before); free internal DRAM
+145.0 KB at the slot's end (143.5 before). The host model of the same WAV did not predict the extra decode (the window path 11 either way): the board's split
+emit / tail is not the host's whole-slot call. Not run: a radio (UAC).
+Kept, with their reasons in `cells_pipeline.rs`'s doc: the gain from the slot's own first second (8.10's loss came from a gain taken from the slot before), the
+emit's search shared in ranges, `Ft8ChunkSink`'s grid, the QSO parity counted from the slots (the transmit scheduler's choice). **The review's "the CoreS3 shares the
+store the same way" was wrong**: the CoreS3 holds `advance` back while core 1 reads the store (`search_busy`, `ready_busy`) and gives the AP and the late path
+copies, so it never writes what is being read; the RP2350's emit did (core 0 advanced while core 1 searched). **The RP2350 now takes the CoreS3's way** (same day:
+`rp2350-wifi/src/ft8.rs`, the audio waits in the backlog from the emit's post until core 1 is done, a slot that closes meanwhile is finished after it). Bench, the same
+10 slots with the QSO context against the build before: the same 198 messages slot by slot (the partner in slots 1, 3, 9); the emit 646-1 041 ms (708-1 135), done
+-202 ms median after the end (-79), one slot of 11 past it (+128; +223 before); core 0, no longer writing rows, decodes more of the ready list; the tail +345 ms median
+(+310: the waiting audio goes in first), +816 at most (+752).
+
+**P2 after the same day's changes** (`live_cells` on the Zero 2 W: `SlotGrid`, `SlotLevel`, `Polyphase12To8k`, the one-a-second `AnchorEstimate`; the recorded `iq41` IQ,
+6 min, replayed in real time, `--sic 13.4`): against the 2026-12-05 build on the same IQ, 570 messages against 575 on the 8 kHz path and 572 against 579 on 12 kHz, the SIC
+done at 14.37 / 14.32 s at worst (14.90 before). The difference is the blind CQ AP, on in the old build and off by default since (8.10): the new build with it on
+(`--ladder-ap`) gives 575, one message traded for another (not looked into), and the SIC at 14.95 s at worst (14.90).
+
+**Each class's preset on one footing (2026-12-06, host model, `pi3_sweep cells:<preset>` whole slot, the 60 slots against `jt9`'s 1 458, hashed calls as `<...>`)**:
+`p1_window` (P1, the CoreS3's window) 985 (67.6 %), `p0_window` (P0, the RP2350) 1 012 (69.4 %), `p1_late` (P1 after the slot) 1 217 (83.5 %), `p2_late` (P2, the Zero 2 W) 1 293
+(88.7 %); not in `jt9`'s list 9 / 9 / 17 / 27 (not judged beyond the 22 recordings' guard). The boards against these: the RP2350 equals the host on the same audio
+(above); the Zero 2 W streaming 1 279-1 284 (8.10); the CoreS3 not run on these 60. The section's table above (72 %, 85.7 %) was on another reference and build.
+
 **The reply deadline is the slot boundary, not boundary + 0.5 s** (`embedded-poc/embedded-shared/src/dual_core.rs` 448-500, `embedded-poc/m5stack-cores3-app/src/decode_pipeline.rs` 296-317): WSJT-X commits the next message at the boundary, the 0.5 s after it is the transceiver's (PTT, rig turnaround,
 modulator padding), and the CoreS3's 500 ms is its audio pipeline's allowance ("the number to watch once the board transmits is `post_slotend` against 0"). On air the CoreS3's window path ends 0.3-0.5 s **after** the boundary (median 332 ms, 2026-09-19): by this reading it is a decode for the log today, and the board does not transmit.
 Sections 1, 8 and 10 below say "boundary + 0.5 s": read it as the audio pipeline's bound.
+
+**Update 2026-12-04: P2 measured on a Raspberry Pi Zero 2 W** (4 x A53 at 1 GHz, 64-bit Raspberry Pi OS Lite; one core; 60 slots of ft8_lib; every figure and the way to repeat it in `FT8_REPLY_TIMELINE.md`):
+- **Structure (decided 2026-12-04, owner): the cells flow alone.** No faithful pass (Normal is 9.55 s and Deep 14.7 s on one core, against a 2.36 s budget; four threads give 1.1-1.2 x) and no hybrid (two decoders glued).
+  The SIC (two passes, **the OSD at once** as WSJT-X runs it, not the board's capped one: a Pi has no such budget) is started **before** the slot's end, at **14.0 s**, on a copy of the store: it costs 0.52 s
+  (the cells are built during reception), so its decodes are out 0.47 s before the end, and the tail **and the QSO-context AP pass** are done **15.14 s into the period at the latest** (15.07 s median; the 15.5 s audio start
+  leaves about 0.36 s for the encode and the output chain, **not measured**). An ordinary partner is decoded by the AP pass before the slot's end (-0.43 s median, -0.20 s at most).
+  **The QSO context must be set on the worker for the SIC's rounds** (not only for a separate pass on the original store): a reply overlapped by a strong neighbour is decoded only after the subtraction, and then
+  the AP adds (`FT8_REPLY_TIMELINE.md` sections 8.6, 8.7: it costs nothing at the median, 15.15 s at the latest for everything); in a clear spot the AP pass alone gives +2.6 to +4.1 dB and the SIC +0.3 dB.
+- **Recall** with `jt9` as the reference, all 60 slots (1 458 references: the 22 recordings and ft8_lib's 38 busy ones, whose reference `scripts/jt9_reference_tsv.py` now makes; today's build): 67.1 % for the window path alone; the SIC with the board's capped OSD 80.9 % at 14.5 s; **with the OSD at once 82.2 % at 14.0 s** (82.5 % at the slot's end); 94.4 % / 97.5 % for the
+  faithful Normal / Deep (`FT8_REPLY_TIMELINE.md` section 7.1; on the 22 recordings alone 80.3 % at 14.0 s). The cells flow with the OSD at once reaches `ft8dec`'s list on `qso3_busy` (16 of 16 with three passes); the cap was the gap (`FT8_REPLY_TIMELINE.md` section 8.5). The 60-slot SIC figures of `PI3_JT9_GAP.md` section 1 (88-90 %) are higher: they ran the blind-CQ AP rung the board does not have (that note's section 21), and the busy slots' reference was ft8_lib's incomplete list (936 entries against `jt9`'s 1 056); the board figures of this section (72 %, 85.7 %) were not re-measured here.
+- **A second core barely helps the SIC** (the rounds are 31 % of the capped SIC, 58 % with the OSD at once: at most 1.18 x / 1.41 x), and it is not needed: the SIC at 14.0 s finishes before the slot's end on one core. The cells flow does not scale with rayon threads either (1.0 x).
+- **The reply deadline**: the protocol's own bound is the audio start, 15.5 s (`FT8_REPLY_TIMELINE.md` section 4); "the boundary" in this section is WSJT-X's GUI. The note lists where the documents disagree (its section 5).
+- **Not measured**: the encode and the output chain (the IC-705's USB audio and VOX), `Finalize`'s equivalent, a live capture.
 
 ## 1. The profiles
 
@@ -122,7 +265,7 @@ The discipline of `AGENT_WORKFLOW.md` holds: host first, predictions written bef
 
 ## 7. Open decisions (owner)
 
-- **D1** whether the cells flow is a Linux profile at all.
+- **D1** whether the cells flow is a Linux profile at all. **P2: yes, decided 2026-12-04 (owner)**: the cells flow alone, measured on a Zero 2 W (section 0, `FT8_REPLY_TIMELINE.md`). P1 and P3 are not decided here.
 - **D2** where profile presets live (library constants or application configuration). **Decided 2026-11-27: the library; revised 2026-11-29: only for the cells flow.** `CellsOptions::p0_window()` / `p0_late()` stay in `mfsk-core`: they are values of **one flow** that the board, the host floors (`embedded-p0`, the tier B tests) and the benches all run, so they must be the same values. **A named hardware class for the faithful pipeline (P1 / P2: `Depth`, AP, lanes, a share of the period) is an application's policy, not a decoder's**: the library holds the knobs (`DecodeParams`, `Depth`, `ApMode`, `PeriodBudget`), the application (skimmer, `mfsk-serve`) or this document holds the recipe. A `mfsk_core::decoder::Profile` was written (commit 51bc9003, branch `wip/profile-p1-p2`) and **left out of `main`**: its values are extrapolated from the host's time, not measured on an A9 or a Pi 3B, and a public type would fix them in the semver. Take it up again when a Pi has measured them.
 - **D3** whether `OsdSeeds::AD` and the capped OSD may become the default on any profile (Issue #766: all are options, off, until the owner agrees and a reviewer has seen the public API).
 - **D4** whether P0 keeps the post-window SIC (needs the second cell store and the held audio, plan section 14) or stays inside the window.

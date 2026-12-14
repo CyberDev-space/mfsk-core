@@ -37,7 +37,9 @@ use num_traits::Float;
 use crate::engine::dsp::symbol_fft::SymbolFft;
 use crate::engine::pipeline::{ScanRow, push_unique};
 use crate::engine::{DecodeContext, FrameLayout, MessageCodec, ModulationParams};
-use crate::fec::qra::{FadingModel, Q65Codec, intrinsics_fast_fading};
+use crate::fec::qra::{
+    FadingModel, Q65_GUARD_BINS, Q65Codec, intrinsics_fast_fading, spread_is_valid, wide_row_len,
+};
 use crate::fec::qra15_65_64::QRA15_65_64_IRR_E23;
 use crate::msg::ApHint;
 use crate::msg::Q65Message;
@@ -212,7 +214,7 @@ fn condition_symbol_spectra(energies: &mut [f32], row_len: usize, nsps: usize) {
     for e in energies.iter_mut() {
         *e = (*e / base).min(S3LIM);
     }
-    super::q3::bzap(energies, ll);
+    super::symspec::bzap(energies, ll);
 }
 
 /// A linear frequency drift to take out before the symbol FFTs:
@@ -283,6 +285,7 @@ pub(super) fn for_each_data_row<W: super::windows::SymbolWindows>(
 }
 
 /// [`for_each_data_row`] collected: the 63 rows row-major (`out[row_len * k + i]` is bin `bin_of(i)` of data symbol `k`).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn data_symbol_rows_chirped(
     audio: &[f32],
@@ -331,15 +334,15 @@ pub(super) fn collect_data_rows<W: super::windows::SymbolWindows>(
 }
 
 /// Extract a wide-energy spectrogram suitable for the fast-fading
-/// metric: per data symbol, capture `64 * (2 + bins_per_tone)`
-/// consecutive FFT bins centred on the data tones, with `nM = 64`
+/// metric: per data symbol, capture `64 * bins_per_tone + 2 * Q65_GUARD_BINS`
+/// consecutive FFT bins centred on the data tones, with `Q65_GUARD_BINS = 128`
 /// bins of leading and trailing pad to give the spread-weighting
-/// window's tails room to roam.
+/// window's tails room to roam (`q65.h` since v3.3.0-beta13; `nM = 64` before).
 ///
 /// Output layout matches `q65_intrinsics_fastfading`'s expectation
 /// in `lib/qra/q65/q65.c`: row-major `n_data × nBinsPerSymbol`, where
-/// `nBinsPerSymbol = 64 * (2 + bins_per_tone)` and the central bin of
-/// data tone 0 in symbol 0 lives at offset `64`.
+/// `nBinsPerSymbol = 64 * bins_per_tone + 2 * Q65_GUARD_BINS` and the central bin of
+/// data tone 0 in symbol 0 lives at offset `Q65_GUARD_BINS`.
 ///
 /// Returns `None` if the audio is too short, the FFT placement falls
 /// off the spectrum, or the wide window cannot fit at the requested
@@ -363,13 +366,12 @@ fn extract_data_energies_wide_chirped<P: ModulationParams>(
     chirp: Option<Chirp>,
 ) -> Option<Vec<f32>> {
     let lay = wide_layout::<P>(sample_rate, base_freq_hz, audio.len(), start_sample)?;
-    Some(data_symbol_rows_chirped(
-        audio,
+    let mut windows = audio;
+    Some(collect_wide_rows(
+        &mut windows,
         sample_rate,
         start_sample,
-        lay.nsps,
-        lay.bins_per_symbol,
-        |i| lay.wide_start + i,
+        &lay,
         chirp,
     ))
 }
@@ -377,14 +379,26 @@ fn extract_data_energies_wide_chirped<P: ModulationParams>(
 /// Where the wide rows of a candidate sit in a symbol's spectrum, and whether they fit.
 pub(super) struct WideLayout {
     pub(super) nsps: usize,
-    /// First FFT bin of a row: 64 bins before the central bin of data tone 0.
+    /// Bins at the start of a row that fall below FFT bin 0 (a carrier within `Q65_GUARD_BINS` bins of DC): they are 0.
+    /// `spec64` reads them (`if(i.lt.0) i=i+nsps`) from the negative side of `q65_analytic`'s signal, which that routine
+    /// zeroes (`analytic(nfft2/2+1:nfft2-1)=0`): all that is there is the symbol window's leakage from the positive side,
+    /// a few bins from DC at most. A real FFT has no negative side (its mirror image is the signal itself), so the bins
+    /// are set to 0 and the leakage is ignored: a divergence, measured only by
+    /// `q65_roundtrip::scan_finds_signal_at_low_dial_frequency` (Q65-30A at 400 Hz, 7 bins) and not at all for a
+    /// carrier closer to DC. The row mean, as `q65_s1_to_s3` fills what runs off `s1`, was tried first and is not
+    /// upstream's value here: it raises `noise_var` by `lead / bins_per_symbol` against upstream's zeros.
+    pub(super) lead: usize,
+    /// First FFT bin of a row that exists: `Q65_GUARD_BINS` bins before the central bin of data tone 0, or bin 0.
     pub(super) wide_start: usize,
-    /// `64 * (2 + bins_per_tone)`.
+    /// `64 * bins_per_tone + 2 * Q65_GUARD_BINS`.
     pub(super) bins_per_symbol: usize,
 }
 
 /// The geometry [`extract_data_energies_wide_chirped`] and a streamed decode share. `None` when the frame does not fit in
-/// `audio_len` samples at `start_sample`, or the carrier is too close to DC, or the wide window runs past Nyquist.
+/// `audio_len` samples at `start_sample`, or the wide window runs past Nyquist (what lies below DC is padded, see
+/// [`WideLayout::lead`]). Past Nyquist is still refused where upstream pads it (`q65_s1_to_s3`) or wraps it (`spec64`):
+/// the 128 guard moves that edge 64 bins down (Q65-15A: from about 5.14 kHz to 4.71 kHz); not ported, nothing
+/// measured there.
 pub(super) fn wide_layout<P: ModulationParams>(
     sample_rate: u32,
     base_freq_hz: f32,
@@ -397,13 +411,11 @@ pub(super) fn wide_layout<P: ModulationParams>(
     let bins_per_tone = (P::TONE_SPACING_HZ / df).round() as usize;
 
     // Central bin of data tone 0 (data tones are FFT tones 1..=64; tone 0 is sync).
-    if base_bin + bins_per_tone < 64 {
-        return None;
-    }
     let central_data_tone0 = base_bin + bins_per_tone;
-    let wide_start = central_data_tone0 - 64; // 64 bins of leading pad
-    let bins_per_symbol = 64 * (2 + bins_per_tone);
-    let wide_end_exclusive = wide_start + bins_per_symbol;
+    let lead = Q65_GUARD_BINS.saturating_sub(central_data_tone0);
+    let wide_start = central_data_tone0.saturating_sub(Q65_GUARD_BINS); // the leading pad
+    let bins_per_symbol = wide_row_len(64, bins_per_tone);
+    let wide_end_exclusive = wide_start + bins_per_symbol - lead;
     if start_sample
         .checked_add(85 * nsps)
         .is_none_or(|end| end > audio_len)
@@ -413,9 +425,53 @@ pub(super) fn wide_layout<P: ModulationParams>(
     }
     Some(WideLayout {
         nsps,
+        lead,
         wide_start,
         bins_per_symbol,
     })
+}
+
+/// [`for_each_data_row`] for a [`WideLayout`]: each row is `lay.bins_per_symbol` long, the first `lay.lead` bins (below
+/// FFT bin 0) zero. `sink` is handed the same buffer each time.
+pub(super) fn for_each_wide_row<W: super::windows::SymbolWindows>(
+    audio: &mut W,
+    sample_rate: u32,
+    start_sample: usize,
+    lay: &WideLayout,
+    chirp: Option<Chirp>,
+    mut sink: impl FnMut(&[f32]),
+) {
+    let lead = lay.lead;
+    let mut full = vec![0.0_f32; lay.bins_per_symbol];
+    for_each_data_row(
+        audio,
+        sample_rate,
+        start_sample,
+        lay.nsps,
+        lay.bins_per_symbol - lead,
+        |i| lay.wide_start + i,
+        chirp,
+        |row| {
+            // `full[..lead]` stays 0: it is never written
+            full[lead..].copy_from_slice(row);
+            sink(&full);
+        },
+    );
+}
+
+/// [`for_each_wide_row`] collected: the 63 rows row-major.
+pub(super) fn collect_wide_rows<W: super::windows::SymbolWindows>(
+    audio: &mut W,
+    sample_rate: u32,
+    start_sample: usize,
+    lay: &WideLayout,
+    chirp: Option<Chirp>,
+) -> Vec<f32> {
+    let mut energies = Vec::with_capacity(lay.bins_per_symbol * 63);
+    for_each_wide_row(audio, sample_rate, start_sample, lay, chirp, |row| {
+        energies.extend_from_slice(row)
+    });
+    energies
 }
 
 /// Submode index (0..=4 ⇒ A..E) inferred from `P::TONE_SPACING_HZ`
@@ -527,8 +583,8 @@ pub(super) fn snr_db_narrow<P: ModulationParams>(energies: &[f32], codeword: &[i
 /// Like [`snr_db_narrow`] but for the **wide** per-symbol energies
 /// layout from [`extract_data_energies_wide`] /
 /// [`averaged_data_energies_wide`] (used by every fast-fading-metric
-/// decode path). Each tone's bin sits at row offset `64 + tone *
-/// bins_per_tone` within the `64 * (2 + bins_per_tone)`-wide window —
+/// decode path). Each tone's bin sits at row offset `Q65_GUARD_BINS + tone *
+/// bins_per_tone` within the `64 * bins_per_tone + 2 * Q65_GUARD_BINS`-wide window —
 /// see [`extract_data_energies_wide`]'s doc comment for the layout
 /// derivation.
 pub(super) fn snr_db_wide<P: ModulationParams>(
@@ -539,7 +595,7 @@ pub(super) fn snr_db_wide<P: ModulationParams>(
     let nsps = (sample_rate as f32 * P::SYMBOL_DT).round() as usize;
     let df = sample_rate as f32 / nsps as f32;
     let bins_per_tone = (P::TONE_SPACING_HZ / df).round().max(1.0) as usize;
-    let bins_per_symbol = 64 * (2 + bins_per_tone);
+    let bins_per_symbol = wide_row_len(64, bins_per_tone);
     let mut xsig = 0.0f32;
     let mut xnoi = 0.0f32;
     for (k, &sym) in codeword.iter().enumerate() {
@@ -553,7 +609,7 @@ pub(super) fn snr_db_wide<P: ModulationParams>(
         // `bins_per_tone >= 1` (clamped above), so `step_by` is safe;
         // the slice naturally runs out at `row.len()`, matching the
         // original manually-indexed loop's `idx >= row.len()` skip.
-        let tail = row.get(64..).unwrap_or(&[]);
+        let tail = row.get(Q65_GUARD_BINS..).unwrap_or(&[]);
         for (tone, &v) in tail.iter().step_by(bins_per_tone).take(64).enumerate() {
             total += v;
             if tone == t {
@@ -822,11 +878,14 @@ pub(crate) fn decode_at_fading_for<P: ModulationParams>(
     ap_hint: Option<Q65Ap<'_>>,
     ctx: &DecodeContext,
 ) -> Option<Q65Result> {
+    if !spread_is_valid(b90_ts) {
+        return None; // `q65.c`: `Q65_DECODE_INVPARAMS`
+    }
     let energies = extract_data_energies_wide::<P>(audio, sample_rate, start_sample, base_freq_hz)?;
 
     // Wide energies → fast-fading intrinsic distributions over GF(64).
     let mut intrinsics = vec![0.0_f32; 64 * 63];
-    let _state = intrinsics_fast_fading(
+    let state = intrinsics_fast_fading(
         &QRA15_65_64_IRR_E23,
         &mut intrinsics,
         &energies,
@@ -835,6 +894,9 @@ pub(crate) fn decode_at_fading_for<P: ModulationParams>(
         model,
         default_es_no_metric(),
     );
+    if state.noise_var.is_nan() || state.noise_var <= 0.0 {
+        return None; // a frame with no energy: `q65.c`'s `fNoiseVar > 0` guard
+    }
 
     let mut codec = Q65Codec::new(&QRA15_65_64_IRR_E23);
     let mut info_syms = [0_i32; 13];
@@ -1044,7 +1106,7 @@ pub(crate) fn decode_scan_with_ap_list_for<P: ModulationParams>(
 /// transmissions is not a realistic concern), so widening the
 /// frequency window carries negligible risk of merging genuinely
 /// distinct signals.
-fn dedup_freq_tol_hz<P: ModulationParams>() -> f32 {
+pub(super) fn dedup_freq_tol_hz<P: ModulationParams>() -> f32 {
     (2.0 * P::TONE_SPACING_HZ).max(4.0)
 }
 
@@ -1082,7 +1144,7 @@ fn scan_with<P: ModulationParams>(
     gate.note_candidates(cands.len());
     let mut seen: Vec<Q65Result> = Vec::new();
     // A candidate inside a signal already decoded is not tried:
-    // `q65_decode.f90:375-377` skips `f0` with
+    // `q65_decode.f90:629-630` skips `f0` with
     // `-baud*mode_q65 < f0-f0dec < 65*baud*mode_q65`, the decoded frame's
     // whole occupied band. Without it a strong signal's other tones each
     // ran the full grid to a failure: 50 BP calls and ~200 ms on a -12 to
@@ -1103,7 +1165,7 @@ fn scan_with<P: ModulationParams>(
         if inside_decoded(&seen, c.freq_hz) {
             continue;
         }
-        // `drift=df*idrift_best` (`q65.f90:542`).
+        // `drift=df*idrift_best` (`q65.f90:946`).
         let Some(decode) = decode(&c, df * idrift as f32) else {
             continue;
         };
@@ -1192,12 +1254,13 @@ impl ScanRow for Q65Result {
 /// [`decode_at_for`] on each candidate in score order, collapsing
 /// duplicate decodes (same message, frequency within
 /// [`dedup_freq_tol_hz`], start sample within ±1 symbol).
-pub(crate) fn decode_scan_for<P: ModulationParams>(
+pub(crate) fn decode_scan_for<P: ModulationParams + FrameLayout>(
     audio: &[f32],
     sample_rate: u32,
     nominal_start_sample: usize,
     params: &super::search::SearchParams,
     depth: GridDepth,
+    opts: &super::dec0::ScanOptions<'_>,
     drift: Option<MaxDrift>,
     on_result: Option<&(dyn Fn(&Q65Result) + Sync)>,
     ctx: &DecodeContext,
@@ -1209,11 +1272,13 @@ pub(crate) fn decode_scan_for<P: ModulationParams>(
         nominal_start_sample,
         params,
         depth,
+        opts,
         None,
         drift,
         on_result,
         ctx,
         gate,
+        None,
     )
 }
 
@@ -1222,12 +1287,13 @@ pub(crate) fn decode_scan_for<P: ModulationParams>(
 /// effective decode threshold by 2–4 dB on Q65-30A and is essential
 /// for EME on 6 m and above.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn decode_scan_with_ap_for<P: ModulationParams>(
+pub(crate) fn decode_scan_with_ap_for<P: ModulationParams + FrameLayout>(
     audio: &[f32],
     sample_rate: u32,
     nominal_start_sample: usize,
     params: &super::search::SearchParams,
     depth: GridDepth,
+    opts: &super::dec0::ScanOptions<'_>,
     ap_hint: Q65Ap<'_>,
     drift: Option<MaxDrift>,
     on_result: Option<&(dyn Fn(&Q65Result) + Sync)>,
@@ -1240,53 +1306,159 @@ pub(crate) fn decode_scan_with_ap_for<P: ModulationParams>(
         nominal_start_sample,
         params,
         depth,
+        opts,
         Some(ap_hint),
         drift,
         on_result,
         ctx,
         gate,
+        None,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn decode_scan_inner<P: ModulationParams>(
+fn decode_scan_inner<P: ModulationParams + FrameLayout>(
     audio: &[f32],
     sample_rate: u32,
     nominal_start_sample: usize,
     params: &super::search::SearchParams,
     depth: GridDepth,
+    opts: &super::dec0::ScanOptions<'_>,
     ap_hint: Option<Q65Ap<'_>>,
     drift: Option<MaxDrift>,
     on_result: Option<&(dyn Fn(&Q65Result) + Sync)>,
     ctx: &DecodeContext,
     gate: &crate::engine::pipeline::BudgetGate<'_>,
+    avg: Option<&super::symspec::S1>,
 ) -> Vec<Q65Result> {
-    scan_with::<P>(
+    let max_drift = drift.map_or(0, |d| d.max_bins);
+    // `q65_loops` at a candidate, with the drift `q65_ccf_22` found for it.
+    let loops = |c: &crate::engine::search::SyncCandidate, drift_hz: f32| {
+        let chirp = drift.filter(|_| drift_hz != 0.0).map(|d| Chirp {
+            hz: drift_hz,
+            centre: d.period_centre,
+            len: d.period_len,
+        });
+        decode_at_grid_for::<P>(
+            audio,
+            sample_rate,
+            c.start_sample,
+            c.freq_hz,
+            depth,
+            ap_hint,
+            chirp,
+            ctx,
+        )
+    };
+    let nsps = (sample_rate as f32 * P::SYMBOL_DT).round() as usize;
+    let df = sample_rate as f32 / nsps as f32;
+    // DIVERGENCE (#551), when asked: the first sync on the unsmoothed spectrogram.
+    let pre: Vec<(crate::engine::search::SyncCandidate, f32)> = if opts.unsmoothed_sync {
+        let spec = super::search::build_spectrogram::<P>(audio, sample_rate);
+        super::search::coarse_search_drift_on_spec_for::<P>(
+            &spec,
+            sample_rate,
+            nominal_start_sample,
+            params,
+            max_drift,
+        )
+        .into_iter()
+        .map(|(c, idrift)| (c, df * idrift as f32))
+        .collect()
+    } else {
+        Vec::new()
+    };
+    super::dec0::scan_literal::<P>(
         audio,
         sample_rate,
         nominal_start_sample,
         params,
-        drift.map_or(0, |d| d.max_bins),
+        max_drift,
+        opts,
         on_result,
         gate,
-        |c, drift_hz| {
-            let chirp = drift.filter(|_| drift_hz != 0.0).map(|d| Chirp {
-                hz: drift_hz,
-                centre: d.period_centre,
-                len: d.period_len,
-            });
-            decode_at_grid_for::<P>(
-                audio,
-                sample_rate,
-                c.start_sample,
-                c.freq_hz,
-                depth,
-                ap_hint,
-                chirp,
-                ctx,
-            )
-        },
+        &pre,
+        avg,
+        |s3, start, f0| decode_q012::<P>(s3, audio, sample_rate, start, f0, depth, ap_hint, ctx),
+        loops,
     )
+}
+
+/// `q65_dec_q012` (`q65.f90:725-777`) on the spectra `q65_s1_to_s3` cut at the Rx frequency's best sync point: the AP
+/// passes (none, then the hint), each a full, unpruned and uncapped `ibwa..=ibwb` sweep with the fast-fading
+/// intrinsics (Lorentzian, `q65_dec2`, `q65.f90:1122-1150`). `s3` is not equalised or clipped: `q65_loops` does that to
+/// its own spectra (`spec64`), not this stage.
+#[allow(clippy::too_many_arguments)]
+fn decode_q012<P: ModulationParams>(
+    s3: &[f32],
+    audio: &[f32],
+    sample_rate: u32,
+    start_sample: usize,
+    base_freq_hz: f32,
+    depth: GridDepth,
+    ap_hint: Option<Q65Ap<'_>>,
+    ctx: &DecodeContext,
+) -> Option<Q65Result> {
+    let baud = 1.0 / P::SYMBOL_DT;
+    let submode = submode_index_from_params::<P>();
+    let mut ibwa = ibwa_for_submode(submode);
+    let mut ibwb = (ibwa + 6).min(15);
+    if depth == GridDepth::Deep {
+        ibwa = (ibwa - 2).max(1);
+        ibwb = (ibwb + 2).min(15);
+    }
+    let mut codec = Q65Codec::new(&QRA15_65_64_IRR_E23);
+    let mut info_syms = [0_i32; 13];
+    let mut intrinsics = vec![0.0_f32; 64 * 63];
+    let es_no = default_es_no_metric();
+    let hyp_storage = [None, ap_hint];
+    let hyps: &[Option<Q65Ap<'_>>] = if ap_used(ap_hint) {
+        &hyp_storage
+    } else {
+        &hyp_storage[1..]
+    };
+    for &hyp in hyps {
+        for ibw in ibwa..=ibwb {
+            let b90_ts = likelihood_width(submode, ibw) / baud;
+            let state = intrinsics_fast_fading(
+                &QRA15_65_64_IRR_E23,
+                &mut intrinsics,
+                s3,
+                submode,
+                b90_ts,
+                FadingModel::Lorentzian,
+                es_no,
+            );
+            if state.noise_var.is_nan() || state.noise_var <= 0.0 {
+                continue;
+            }
+            let Ok(iterations) = bp_decode(
+                &mut codec,
+                &intrinsics,
+                &mut info_syms,
+                hyp,
+                depth.maxiters(),
+            ) else {
+                continue;
+            };
+            let codeword = reencode(&mut codec, &info_syms);
+            if let Some(mut r) = finish::<P>(
+                &info_syms,
+                &codeword,
+                iterations,
+                Energies::Wide(s3),
+                SnrAudio::Slot(audio),
+                sample_rate,
+                start_sample,
+                base_freq_hz,
+                ctx,
+            ) {
+                r.ap = ap_used(hyp);
+                return Some(r);
+            }
+        }
+    }
+    None
 }
 
 /// WSJT-X's **Max Drift** for a scan: the search range in bins, and the
@@ -1340,12 +1512,30 @@ impl GridDepth {
 }
 
 /// Submode-specific `b90` sweep lower bound (`ibwa`), matching the
-/// table at `lib/q65_decode.f90:168-178`. `ibwb = min(15, ibwa+6)`.
+/// table at `lib/q65_decode.f90:433-436` (v3.3.0-beta13 `ef9daffe0`: D and E start
+/// at 1 and sample the wider widths through [`likelihood_width`]; C keeps 8).
+/// `ibwb = min(15, ibwa+6)`.
 pub(crate) fn ibwa_for_submode(submode: u8) -> i32 {
     match submode {
-        0 => 1, // A
         1 => 3, // B
-        _ => 8, // C, D, E
+        2 => 8, // C
+        _ => 1, // A, D, E (and F)
+    }
+}
+
+/// `q65_likelihood_width(trial)` (`lib/qra/q65/q65.f90`, v3.3.0-beta13): the spread bandwidth `b90`, in Hz, that trial
+/// `ibw` (`ibwa..=ibwb`) names. A, B and C step `1.72^ibw`; D, E and F (`bins_per_tone >= 8`) cover light and heavy
+/// spreads in the same trial budget with the exponents `1, 3, 5, 6, 7, 8, 10, 11, 12`, so `ibw` is `1..=9` there.
+pub(crate) fn likelihood_width(submode: u8, ibw: i32) -> f32 {
+    const WIDE_INDICES: [i32; 9] = [1, 3, 5, 6, 7, 8, 10, 11, 12];
+    debug_assert!(
+        submode < 3 || (1..=9).contains(&ibw),
+        "likelihood_width: trial {ibw} is outside 1..=9 for D/E/F"
+    );
+    if submode >= 3 {
+        1.72_f32.powi(WIDE_INDICES[(ibw - 1) as usize])
+    } else {
+        1.72_f32.powi(ibw)
     }
 }
 
@@ -1410,26 +1600,10 @@ fn decode_at_grid_for<P: ModulationParams>(
     let mut intrinsics = vec![0.0_f32; 64 * 63];
     let es_no = default_es_no_metric();
 
-    // Without drift: `q65_dec_q012`'s unpruned sweep at (0,0), then
-    // `q65_loops`' pruned cells around it. `q65_loops` revisits (0,0)
-    // pruned, a subset of what already failed there, so it is skipped. With
-    // drift, upstream still runs `q65_dec_q012` on the undrifted spectra
-    // first, and only `q65_loops` takes the drift out (`a(2)=-0.5*drift`) —
-    // over every cell, (0,0) included, pruned and capped like the rest.
-    // `(chirp, centre exempt from pruning, which cells)`:
-    #[derive(Clone, Copy, PartialEq)]
-    enum Cells {
-        Centre,
-        AroundCentre,
-        All,
-    }
-    let passes: &[(Option<Chirp>, bool, Cells)] = match chirp {
-        None => &[
-            (None, true, Cells::Centre),
-            (None, false, Cells::AroundCentre),
-        ],
-        Some(_) => &[(None, true, Cells::Centre), (chirp, false, Cells::All)],
-    };
+    // `q65_loops` itself (`q65_loops.f90:51-91`): every cell, (0,0) included, pruned by `maxdist` (not at (0,0) for
+    // D/E/F, `:72`), with the drift (when there is one) taken out of the spectra. `q65_dec_q012`'s unpruned sweep is a
+    // stage of its own, [`decode_q012`], at the Rx frequency only.
+    let passes: &[Option<Chirp>] = &[chirp];
     // With an AP hint, every stage is tried without AP first and then with
     // it: `q65_dec_q012`'s (`q65.f90:365`) and `q65_decode.f90:237,406`'s `do ipass=0,npasses`
     // loops, `apmask=0` at `ipass=0` (#555). Before, a hinted scan tried
@@ -1441,12 +1615,7 @@ fn decode_at_grid_for<P: ModulationParams>(
         &hyp_storage[1..]
     };
     let cells_n = (idfmax * idtmax) as usize;
-    for &(chirp, centre_exempt, which) in passes {
-        let (idfmax, idtmax) = if which == Cells::Centre {
-            (1, 1)
-        } else {
-            (idfmax, idtmax)
-        };
+    for &chirp in passes {
         // Each cell's spectra once per pass, shared by the hypotheses.
         let mut cache: Vec<Option<Option<Vec<f32>>>> = vec![None; cells_n];
         for &hyp in hyps {
@@ -1455,9 +1624,6 @@ fn decode_at_grid_for<P: ModulationParams>(
                 let freq_shift = base_freq_hz + 0.5 * baud * ndf as f32;
                 for idt in 1..=idtmax {
                     let ndt = zigzag_offset(idt);
-                    if which == Cells::AroundCentre && ndf == 0 && ndt == 0 {
-                        continue;
-                    }
                     let ndist_ft = ndf * ndf + ndt * ndt;
                     if ndist_ft > maxdist {
                         // Even the closest b90 (distance 0) can't satisfy the
@@ -1479,7 +1645,11 @@ fn decode_at_grid_for<P: ModulationParams>(
                             chirp,
                         )
                         .map(|mut e| {
-                            condition_symbol_spectra(&mut e, 64 * (2 + (1usize << submode)), nsps);
+                            condition_symbol_spectra(
+                                &mut e,
+                                wide_row_len(64, 1usize << submode),
+                                nsps,
+                            );
                             e
                         })
                     });
@@ -1488,29 +1658,17 @@ fn decode_at_grid_for<P: ModulationParams>(
                     };
 
                     for ibw in ibwa..=ibwb {
-                        // At the unperturbed (Δf,Δt)=(0,0) cell, WSJT-X always
-                        // runs a full, UNPRUNED ibwa..=ibwb sweep first —
-                        // `q65_dec_q012` (`lib/qra/q65/q65.f90:381`), called
-                        // from `q65_dec0` before `q65_loops` ever runs. Only
-                        // once that full-range attempt fails does `q65_loops`
-                        // itself run, and *it* prunes by `maxdist` at every
-                        // (Δf,Δt) including (0,0) — but by then ibwa..ibwb at
-                        // (0,0) is already known to have failed, so the
-                        // pruning there is redundant, not restrictive. Pruning
-                        // it here too (as an earlier port did) silently drops
-                        // the low-ibw end for wide-ibwa submodes (C/D/E) that
-                        // matters most for near-zero-fading signals, producing
-                        // a measured ~4 dB sensitivity regression vs real jt9
-                        // (`-d 1`, `docs/notes/Q65_BENCHMARK.md`).
                         let ndist = ndist_ft + (ibw - ibw0) * (ibw - ibw0);
-                        if !(centre_exempt && ndf == 0 && ndt == 0) && ndist > maxdist {
+                        let centre = ndf == 0 && ndt == 0;
+                        // `q65_loops.f90:72` (beta13 `0e7e292d3`): the prune does not apply at (0,0) for D/E/F
+                        // (`mode_q65 >= 8`), drift pass or not.
+                        let unpruned = centre && submode >= 3;
+                        if !unpruned && ndist > maxdist {
                             continue;
                         }
-                        let b90 = 1.72_f32.powi(ibw);
-                        // `q65_loops.f90:73` caps b90 at 345 Hz for the (Δf,Δt)
-                        // retry cells; `q65_dec_q012`'s full (0,0) sweep has no
-                        // such cap, so only apply it off-center.
-                        if !(centre_exempt && ndf == 0 && ndt == 0) && b90 > 345.0 {
+                        let b90 = likelihood_width(submode, ibw);
+                        // `q65_loops.f90:74-75`: b90 capped at 345 Hz for A-C and at 700 Hz for every mode.
+                        if (submode < 3 && b90 > 345.0) || b90 > 700.0 {
                             continue;
                         }
                         let b90_ts = b90 / baud;
@@ -1522,7 +1680,7 @@ fn decode_at_grid_for<P: ModulationParams>(
                         // in the multi-period fading sweep,
                         // `decode_multi_period_for`, which faithfully tries
                         // both).
-                        let _state = intrinsics_fast_fading(
+                        let state = intrinsics_fast_fading(
                             &QRA15_65_64_IRR_E23,
                             &mut intrinsics,
                             energies,
@@ -1531,6 +1689,9 @@ fn decode_at_grid_for<P: ModulationParams>(
                             FadingModel::Lorentzian,
                             es_no,
                         );
+                        if state.noise_var.is_nan() || state.noise_var <= 0.0 {
+                            continue; // no energy in the frame: `q65.c`'s `fNoiseVar > 0` guard
+                        }
 
                         let Ok(iterations) = bp_decode(
                             &mut codec,
@@ -1720,8 +1881,11 @@ fn decode_fading_with_energies<P: ModulationParams>(
     model: FadingModel,
     ctx: &DecodeContext,
 ) -> Option<Q65Result> {
+    if !spread_is_valid(b90_ts) {
+        return None;
+    }
     let mut intrinsics = vec![0.0_f32; 64 * 63];
-    let _state = intrinsics_fast_fading(
+    let state = intrinsics_fast_fading(
         &QRA15_65_64_IRR_E23,
         &mut intrinsics,
         energies,
@@ -1730,6 +1894,9 @@ fn decode_fading_with_energies<P: ModulationParams>(
         model,
         default_es_no_metric(),
     );
+    if state.noise_var.is_nan() || state.noise_var <= 0.0 {
+        return None;
+    }
 
     let mut codec = Q65Codec::new(&QRA15_65_64_IRR_E23);
     let mut info_syms = [0_i32; 13];
@@ -1800,12 +1967,42 @@ fn decode_averaged_plain_for<P: ModulationParams>(
 /// (the narrow-band energies are re-extracted from all of them).
 #[derive(Default)]
 pub(crate) struct MultiPeriod {
+    /// `s1a` of `q65_decode.f90`: the running average of the smoothed `s1`, weight `1 / min(navg, 4)`
+    /// (`q65.f90:669-674`; `raw_prepared` is not averaged): what `iavg=2` syncs and decodes on.
+    s1a: Option<super::symspec::S1>,
+    /// The unsmoothed spectrogram's average, for the crate's own ladder ([`AvgOptions::averaging_ladder`],
+    /// [`AvgOptions::averaged_ap_list`]) only.
     ema_spec: Option<super::search::Spectrogram>,
     q3_avg: Option<super::q3::AveragedSpectra>,
     history: Vec<Vec<f32>>,
     /// The candidates the last [`Self::step`]'s search kept; `None` if it ran none (the q3
     /// decode on the averaged spectra had already decoded). `SlotResult::candidates`, #697.
     pub(crate) last_candidates: Option<u32>,
+}
+
+/// What one averaged period decodes with besides upstream's flow.
+#[derive(Clone, Copy)]
+pub(crate) struct AvgOptions<'a> {
+    pub(crate) scan: super::dec0::ScanOptions<'a>,
+    pub(crate) depth: GridDepth,
+    pub(crate) ap_hint: Option<Q65Ap<'a>>,
+    /// DIVERGENCE: Stage B, the AP-list decode on averaged narrow energies (not in `q65_decode.f90`).
+    pub(crate) averaged_ap_list: bool,
+    /// DIVERGENCE: the fast-fading {3, 8, 15} x {Gaussian, Lorentzian} and plain BP over averaged narrow energies
+    /// (not in `q65_decode.f90`).
+    pub(crate) averaging_ladder: bool,
+}
+
+impl Default for AvgOptions<'_> {
+    fn default() -> Self {
+        Self {
+            scan: super::dec0::ScanOptions::default(),
+            depth: GridDepth::Fast,
+            ap_hint: None,
+            averaged_ap_list: false,
+            averaging_ladder: false,
+        }
+    }
 }
 
 impl MultiPeriod {
@@ -1816,9 +2013,11 @@ impl MultiPeriod {
         self.history.drain(..extra);
     }
 
-    /// One more period: update the averages and decode against them. At most
-    /// one decode, the first stage that succeeds, as the batch form returns
-    /// per period.
+    /// One more period: update `s1a` and decode in `q65_decode.f90`'s order (v3.3.0-beta13): `iavg=0` at the Rx
+    /// frequency on this period (q3, then `q65_dec_q012` and `q65_loops`); from the second period on, `iavg=1` (q3 on
+    /// `s1a`) and `iavg=2` (`q65_ccf_22` + `q65_dec_q012` on `s1a`, no loops); then the candidate loop, from `s1a`'s
+    /// candidates when `iavg=2` ran, each decoded by `q65_loops` on this period's audio and skipped inside a decoded
+    /// band. The crate's own ladder over averaged narrow energies runs after that, only when [`AvgOptions`] asks.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn step<P: ModulationParams + FrameLayout>(
         &mut self,
@@ -1828,69 +2027,176 @@ impl MultiPeriod {
         params: &super::search::SearchParams,
         ap_codewords: Option<&[[i32; 63]]>,
         q3: Option<super::q3::Q3Params>,
+        opts: &AvgOptions<'_>,
         ctx: &DecodeContext,
-    ) -> Option<Q65Result> {
+    ) -> Vec<Q65Result> {
         use super::search::{build_spectrogram, coarse_search_on_spec_for};
 
         self.last_candidates = None;
         let i = self.history.len();
-        if self.ema_spec.is_none() {
-            // Initialise the average from the first period.
-            let spec = build_spectrogram::<P>(audio, sample_rate);
-            if spec.n_time == 0 {
-                return None;
-            }
-            self.ema_spec = Some(spec);
+        let legacy = opts.averaged_ap_list || opts.averaging_ladder;
+
+        // `s1a` (`q65.f90:669-674`): `u = 1 / min(navg, 4)`; the first period is its own average.
+        let slot_start = nominal_start_sample as i64
+            - (<P as FrameLayout>::TX_START_OFFSET_S * sample_rate as f32) as i64;
+        let (s1, _raw) = super::symspec::symspec::<P>(audio, sample_rate, slot_start);
+        if s1.iz == 0 || s1.jz == 0 {
+            return Vec::new();
         }
-        let ema_spec = self.ema_spec.as_mut()?;
+        let blend = |avg: &mut super::symspec::S1, new: &super::symspec::S1, u: f32| {
+            if avg.iz == new.iz && avg.jz == new.jz {
+                for (e, s) in avg.data.iter_mut().zip(&new.data) {
+                    *e = u * *s + (1.0 - u) * *e;
+                }
+            }
+            // (else: dimension mismatch, keep the prior average)
+        };
+        let u = 1.0_f32 / ((i + 1).min(4) as f32);
+        match self.s1a.as_mut() {
+            Some(a) => {
+                blend(a, &s1, u);
+            }
+            None => {
+                self.s1a = Some(s1);
+            }
+        }
+
+        if legacy {
+            if self.ema_spec.is_none() {
+                // Initialise the average from the first period.
+                let spec = build_spectrogram::<P>(audio, sample_rate);
+                if spec.n_time > 0 {
+                    self.ema_spec = Some(spec);
+                }
+            } else if i > 0
+                && let Some(ema_spec) = self.ema_spec.as_mut()
+            {
+                let slot_spec = build_spectrogram::<P>(audio, sample_rate);
+                // EMA update: weight = 1 / min(navg, 4), the same accumulator as `s1a`.
+                if slot_spec.n_time == ema_spec.n_time
+                    && slot_spec.n_freq == ema_spec.n_freq
+                    && slot_spec.mags_sqr.len() == ema_spec.mags_sqr.len()
+                {
+                    let one_minus = 1.0 - u;
+                    for (e, s) in ema_spec.mags_sqr.iter_mut().zip(&slot_spec.mags_sqr) {
+                        *e = u * *s + one_minus * *e;
+                    }
+                    ema_spec.noise_per_bin =
+                        u * slot_spec.noise_per_bin + one_minus * ema_spec.noise_per_bin;
+                }
+            }
+        }
         let b90_ladder = [3.0_f32, 8.0, 15.0];
         let fading_models = [FadingModel::Gaussian, FadingModel::Lorentzian];
         if q3.is_some() && self.q3_avg.is_none() {
             self.q3_avg = Some(super::q3::AveragedSpectra::new());
         }
 
-        if i > 0 {
-            let slot_spec = build_spectrogram::<P>(audio, sample_rate);
-            // EMA update: weight = 1 / min(navg, 4) — matches WSJT-X's
-            // `ntc = min(navg, 4); u = 1.0/ntc` accumulator. After the
-            // 4th slot the time constant saturates, so older history
-            // decays at a fixed rate (~25%/slot).
-            if slot_spec.n_time == ema_spec.n_time
-                && slot_spec.n_freq == ema_spec.n_freq
-                && slot_spec.mags_sqr.len() == ema_spec.mags_sqr.len()
-            {
-                let weight = 1.0_f32 / ((i + 1).min(4) as f32);
-                let one_minus = 1.0 - weight;
-                for (e, s) in ema_spec.mags_sqr.iter_mut().zip(&slot_spec.mags_sqr) {
-                    *e = weight * *s + one_minus * *e;
-                }
-                ema_spec.noise_per_bin =
-                    weight * slot_spec.noise_per_bin + one_minus * ema_spec.noise_per_bin;
+        // `q65_decode.f90` `decode`, in its order (the line numbers are v3.3.0-beta13's):
+        //   iavg=0 (471-516): q3 and `q65_dec_q012` + `q65_loops` at `nfqso` on this period's `s1`;
+        //   iavg=1 (520-533): q3 on the averaged `s1a`, from the second period on, if nothing decoded yet;
+        //   iavg=2 (545-562): `q65_ccf_22` + `q65_dec_q012` on `s1a` (no loops at `nfqso`), if still nothing;
+        //   the candidate loop (621-734) on the candidates of the last `q65_dec0` call, skipping each decoded band.
+        let gate = crate::engine::pipeline::BudgetGate::new(None);
+        let mut found: Vec<Q65Result> = Vec::new();
+        let push = |found: &mut Vec<Q65Result>, d: Q65Result| {
+            if !found.iter().any(|f| f.message == d.message) {
+                found.push(d);
             }
-            // (else: dimension mismatch, keep prior EMA — this slot
-            // still contributes to per-candidate energy averaging.)
-        }
-
-        // `iavg=1` (`q65_decode.f90:263-272`): once two periods are in, the
-        // q3 decode on the averaged `s1a` at the Rx frequency, before the
-        // rest of the ladder. One result a slot, as everywhere below.
-        let mut slot_decode: Option<Q65Result> = None;
-        if let (Some(codewords), Some(q3p), Some(avg)) = (ap_codewords, q3, self.q3_avg.as_mut()) {
-            avg.push::<P>(audio, sample_rate, q3p.slot_start);
-            slot_decode =
-                super::q3::decode_q3_averaged::<P>(avg, audio, sample_rate, q3p, codewords, ctx);
-        }
-
-        let candidates = if slot_decode.is_some() {
-            Vec::new()
-        } else {
-            let found =
-                coarse_search_on_spec_for::<P>(ema_spec, sample_rate, nominal_start_sample, params);
-            self.last_candidates = Some(u32::try_from(found.len()).unwrap_or(u32::MAX));
-            found
         };
-
+        let scan =
+            |scan_opts: &super::dec0::ScanOptions<'_>, avg: Option<&super::symspec::S1>, gate| {
+                decode_scan_inner::<P>(
+                    audio,
+                    sample_rate,
+                    nominal_start_sample,
+                    params,
+                    opts.depth,
+                    scan_opts,
+                    opts.ap_hint,
+                    None,
+                    None,
+                    ctx,
+                    gate,
+                    avg,
+                )
+            };
+        if q3.is_some() && self.q3_avg.is_none() {
+            self.q3_avg = Some(super::q3::AveragedSpectra::new());
+        }
+        // iavg=0: this period alone.
+        if let (Some(codewords), Some(q3p)) = (ap_codewords, q3)
+            && let Some(d) = super::q3::decode_q3_for::<P>(audio, sample_rate, q3p, codewords, ctx)
+        {
+            push(&mut found, d);
+        }
+        if found.is_empty() {
+            let o = super::dec0::ScanOptions {
+                skip_candidates: true,
+                ..opts.scan
+            };
+            for d in scan(&o, None, &gate) {
+                push(&mut found, d);
+            }
+        }
+        // iavg=1 and iavg=2: the average, once there is one (`navg >= 2`).
+        let mut averaged_sync = false;
+        if found.is_empty() && i >= 1 {
+            if let (Some(codewords), Some(q3p), Some(avg)) =
+                (ap_codewords, q3, self.q3_avg.as_mut())
+            {
+                avg.push::<P>(audio, sample_rate, q3p.slot_start);
+                if let Some(d) =
+                    super::q3::decode_q3_averaged::<P>(avg, audio, sample_rate, q3p, codewords, ctx)
+                {
+                    push(&mut found, d);
+                }
+            }
+            if found.is_empty() {
+                averaged_sync = true;
+                let o = super::dec0::ScanOptions {
+                    skip_rx_loops: true,
+                    skip_candidates: true,
+                    ..opts.scan
+                };
+                for d in scan(&o, self.s1a.as_ref(), &gate) {
+                    push(&mut found, d);
+                }
+            }
+        } else if let (Some(q3p), Some(avg)) = (q3, self.q3_avg.as_mut()) {
+            // keep the averaged spectra current
+            avg.push::<P>(audio, sample_rate, q3p.slot_start);
+        }
+        // The candidate loop: the candidates of `s1a` when `iavg=2` ran, else of this period's `s1`.
+        let freqs: Vec<f32> = found.iter().map(|d| d.freq_hz).collect();
+        let o = super::dec0::ScanOptions {
+            skip_rx_stage: true,
+            decoded_freqs: &freqs,
+            ..opts.scan
+        };
+        for d in scan(
+            &o,
+            if averaged_sync {
+                self.s1a.as_ref()
+            } else {
+                None
+            },
+            &gate,
+        ) {
+            push(&mut found, d);
+        }
+        self.last_candidates = gate.candidates();
         self.history.push(audio.to_vec());
+        if !found.is_empty() || !legacy {
+            return found;
+        }
+
+        let mut slot_decode: Option<Q65Result> = None;
+        let Some(ema_spec) = self.ema_spec.as_ref() else {
+            return Vec::new();
+        };
+        let candidates =
+            coarse_search_on_spec_for::<P>(ema_spec, sample_rate, nominal_start_sample, params);
         let history_refs: Vec<&[f32]> = self.history.iter().map(Vec::as_slice).collect();
         let history = history_refs.as_slice();
 
@@ -1919,7 +2225,7 @@ impl MultiPeriod {
             let mut energies_narrow: Option<Option<Vec<f32>>> = None;
 
             // Stage B — AP-list decode on averaged narrow energies.
-            if let Some(codewords) = ap_codewords
+            if let Some(codewords) = ap_codewords.filter(|_| opts.averaged_ap_list)
                 && let Some(energies) = energies_narrow
                     .get_or_insert_with(|| {
                         averaged_data_energies::<P>(
@@ -1953,12 +2259,14 @@ impl MultiPeriod {
             // `decode_fading_with_energies` on every one of the 6 sweep
             // calls below — see that function's doc comment for why
             // this is deliberate, not an oversight.
-            if let Some(energies) = averaged_data_energies_wide::<P>(
-                history,
-                sample_rate,
-                cand.start_sample,
-                cand.freq_hz,
-            ) {
+            if opts.averaging_ladder
+                && let Some(energies) = averaged_data_energies_wide::<P>(
+                    history,
+                    sample_rate,
+                    cand.start_sample,
+                    cand.freq_hz,
+                )
+            {
                 for &b90 in &b90_ladder {
                     for &model in &fading_models {
                         if let Some(d) = decode_fading_with_energies::<P>(
@@ -1983,16 +2291,17 @@ impl MultiPeriod {
             // or computes it fresh here on first use otherwise (never
             // computed at all if Stage B or Stage C-fading already
             // succeeded above, since this line is then unreached).
-            if let Some(energies) = energies_narrow
-                .get_or_insert_with(|| {
-                    averaged_data_energies::<P>(
-                        history,
-                        sample_rate,
-                        cand.start_sample,
-                        cand.freq_hz,
-                    )
-                })
-                .as_deref()
+            if opts.averaging_ladder
+                && let Some(energies) = energies_narrow
+                    .get_or_insert_with(|| {
+                        averaged_data_energies::<P>(
+                            history,
+                            sample_rate,
+                            cand.start_sample,
+                            cand.freq_hz,
+                        )
+                    })
+                    .as_deref()
                 && let Some(d) = decode_averaged_plain_for::<P>(
                     energies,
                     history,
@@ -2007,7 +2316,7 @@ impl MultiPeriod {
             }
         }
 
-        slot_decode
+        slot_decode.into_iter().collect()
     }
 }
 
@@ -2020,7 +2329,7 @@ impl MultiPeriod {
 /// The function processes the slots in order, maintaining an
 /// **exponential moving average** of the per-slot spectrogram with
 /// time constant `min(navg, 4)` (`u = 1.0 / min(i+1, 4)`, matching the
-/// `lib/qra/q65/q65.f90:300-304` accumulator). At each slot the
+/// `lib/qra/q65/q65.f90:669-674` accumulator). At each slot the
 /// running-average spectrogram drives a coarse sync search, and for
 /// every surviving candidate a 3-stage decode ladder is tried
 /// against energies averaged across all slots seen so far:
@@ -2048,6 +2357,7 @@ pub(crate) fn decode_multi_period_for<P: ModulationParams + FrameLayout>(
     params: &super::search::SearchParams,
     ap_codewords: Option<&[[i32; 63]]>,
     q3: Option<super::q3::Q3Params>,
+    opts: &AvgOptions<'_>,
     on_result: Option<&(dyn Fn(&Q65Result) + Sync)>,
     ctx: &DecodeContext,
 ) -> Vec<Q65Result> {
@@ -2061,13 +2371,14 @@ pub(crate) fn decode_multi_period_for<P: ModulationParams + FrameLayout>(
             params,
             ap_codewords,
             q3,
+            opts,
             ctx,
         );
-        if mp.ema_spec.is_none() {
+        if mp.s1a.is_none() {
             // The first period has no usable spectrogram: nothing to average.
             break;
         }
-        if let Some(d) = step {
+        for d in step {
             let dup = output
                 .iter()
                 .any(|prev| prev.message == d.message && (prev.freq_hz - d.freq_hz).abs() <= 4.0);
@@ -2223,8 +2534,16 @@ mod tests {
     #[test]
     fn scan_recovers_clean_message_without_alignment_hint() {
         let freq = 1500.0;
-        let audio =
+        let sig =
             synthesize_standard("CQ", "JA1ABC", "PM95", 12_000, freq, 0.3).expect("pack + synth");
+        // The frame starts 137 samples after the nominal start, off the `nsps / 8` grid `q65_ccf_22` syncs on, in
+        // light noise: the scan must find it from the sync alone (a noise-free frame on the grid decodes by luck of
+        // the alignment, and one 150 samples off it does not at the default depth).
+        let noise = noise_audio(sig.len() + 6_000, 11);
+        let mut audio: Vec<f32> = noise.iter().map(|x| 0.02 * x).collect();
+        for (a, s) in audio[137..].iter_mut().zip(&sig) {
+            *a += s;
+        }
         let decodes = DecodeRequest::<Q65a30>::new(
             &audio,
             12_000,
@@ -2232,7 +2551,7 @@ mod tests {
             super::super::search::default_search_params(),
         )
         .decode();
-        assert!(!decodes.is_empty(), "scan must find a clean signal");
+        assert!(!decodes.is_empty(), "scan must find the signal");
         assert_eq!(decodes[0].message, "CQ JA1ABC PM95");
     }
 
@@ -2298,5 +2617,82 @@ mod tests {
             with_ht.message.contains("JL1NIE/1") && with_ht.message.contains("<JA1ABC>"),
             "expected the hashed callsign to resolve via the supplied table: {with_ht:?}"
         );
+    }
+
+    /// beta13's trial lists: `ibwa` per sub-mode, and the width a trial names (`q65_likelihood_width`).
+    #[test]
+    fn the_trial_widths_follow_beta13() {
+        assert_eq!(
+            (0..=4).map(ibwa_for_submode).collect::<Vec<_>>(),
+            [1, 3, 8, 1, 1]
+        );
+        for ibw in 1..=15 {
+            assert_eq!(likelihood_width(0, ibw), 1.72_f32.powi(ibw));
+            assert_eq!(likelihood_width(2, ibw), 1.72_f32.powi(ibw));
+        }
+        let wide = [1, 3, 5, 6, 7, 8, 10, 11, 12];
+        for sub in [3u8, 4, 5] {
+            for (k, &e) in wide.iter().enumerate() {
+                assert_eq!(likelihood_width(sub, k as i32 + 1), 1.72_f32.powi(e));
+            }
+        }
+        // Deep's widest sweep, D/E: `ibwa = 1`, `ibwb = 7 + 2`
+        assert_eq!((ibwa_for_submode(3) + 6).min(15) + 2, 9);
+    }
+
+    /// A carrier within `Q65_GUARD_BINS` bins of DC has a window that starts below bin 0: those bins are `lead`.
+    #[test]
+    fn a_window_below_dc_is_padded_not_refused() {
+        let at = |hz: f32| wide_layout::<Q65a30>(12_000, hz, 12_000 * 30, 0).expect("fits");
+        let low = at(400.0); // bin 120: central bin of tone 0 is 121, 128 - 121 = 7 below
+        assert_eq!((low.lead, low.wide_start), (7, 0));
+        let high = at(2000.0);
+        assert_eq!(high.lead, 0);
+        assert_eq!(low.bins_per_symbol, high.bins_per_symbol);
+        assert_eq!(high.bins_per_symbol, 64 + 2 * Q65_GUARD_BINS);
+    }
+
+    /// The bins below FFT bin 0 are zero, and the rest is the narrow-window rows' bins as they are.
+    #[test]
+    fn the_bins_below_dc_are_zero() {
+        let audio = synthesize_standard("CQ", "K1ABC", "FN42", 12_000, 400.0, 0.3).expect("synth");
+        let mut slot = vec![0.0_f32; 12_000];
+        slot.extend_from_slice(&audio);
+        slot.resize(12_000 * 30, 0.0);
+        let lay = wide_layout::<Q65a30>(12_000, 400.0, slot.len(), 12_000).expect("fits");
+        assert_eq!(lay.lead, 7);
+        let mut windows = slot.as_slice();
+        let wide = collect_wide_rows(&mut windows, 12_000, 12_000, &lay, None);
+        assert_eq!(wide.len(), 63 * lay.bins_per_symbol);
+        for row in wide.chunks_exact(lay.bins_per_symbol) {
+            assert!(row[..lay.lead].iter().all(|&v| v == 0.0));
+            assert!(row[lay.lead..].iter().all(|&v| v >= 0.0));
+            assert!(row[lay.lead..].iter().any(|&v| v > 0.0));
+        }
+    }
+
+    /// A spread that is not finite and positive is `Q65_DECODE_INVPARAMS` upstream: nothing decodes, and nothing panics
+    /// (the C ABI hands a caller's `fading_b90_ts` straight to this).
+    #[test]
+    fn a_bad_spread_decodes_nothing_and_does_not_panic() {
+        let audio = synthesize_standard("CQ", "K1ABC", "FN42", 12_000, 1500.0, 0.3).expect("synth");
+        let mut slot = vec![0.0_f32; 12_000];
+        slot.extend_from_slice(&audio);
+        slot.resize(12_000 * 30, 0.0);
+        let ctx = DecodeContext::default();
+        for b90_ts in [0.0, -1.0, f32::NAN, f32::INFINITY, 1.0e30] {
+            let r = decode_at_fading_for::<Q65a30>(
+                &slot,
+                12_000,
+                12_000,
+                1500.0,
+                b90_ts,
+                FadingModel::Lorentzian,
+                None,
+                &ctx,
+            );
+            // 1e30 is finite and positive: the window clamps to the guard band and the decode runs
+            assert!(r.is_none() || b90_ts == 1.0e30, "b90_ts {b90_ts}");
+        }
     }
 }

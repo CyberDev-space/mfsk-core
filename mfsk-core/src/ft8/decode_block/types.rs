@@ -412,8 +412,12 @@ pub(in crate::ft8) struct PassCtx {
     #[cfg(feature = "cells-flow")]
     pub gate: Option<GateCtx>,
     /// The operator's QSO ([`ApContext`](super::ap_context::ApContext)): the cells flow's AP rung runs its passes on the candidates near the partner's frequency. `None` everywhere else.
-    #[cfg(feature = "cells-flow")]
+    #[cfg(feature = "cells-ap")]
     pub ap_ctx: Option<super::ap_context::ApContext>,
+    /// The cells flow's blind-CQ rung (`iaptype 1`, pass 12) on a candidate the staircase fails, anywhere in the band ([`ApLock::blind_cq`](super::ap_context::ApLock::blind_cq)).
+    /// Off everywhere but a cells worker that asks for it; skipped where the faithful ladder's AP step ([`ladder_ap`](Self::ladder_ap)) runs (an `fft-rustfft` build).
+    #[cfg(feature = "cells-ap")]
+    pub blind_cq: bool,
 }
 
 /// Which of the OSD fallback's ten runs a candidate gets: `ft8b.f90` seeds `osd174_91` from five LLR variants (`a` to `e`) at two BP snapshots each, in that order, and
@@ -475,8 +479,10 @@ impl PassCtx {
         ladder_ap: true,
         #[cfg(feature = "cells-flow")]
         gate: None,
-        #[cfg(feature = "cells-flow")]
+        #[cfg(feature = "cells-ap")]
         ap_ctx: None,
+        #[cfg(feature = "cells-ap")]
+        blind_cq: false,
     };
 
     /// This context with the faithful ladder's AP step on or off ([`ladder_ap`](Self::ladder_ap)).
@@ -497,12 +503,18 @@ impl PassCtx {
     }
 
     /// This context with the QSO's AP rung (the cells flow).
-    #[cfg(feature = "cells-flow")]
+    #[cfg(feature = "cells-ap")]
     pub(in crate::ft8) const fn with_ap_context(
         self,
         ap_ctx: Option<super::ap_context::ApContext>,
     ) -> PassCtx {
         PassCtx { ap_ctx, ..self }
+    }
+
+    /// This context with the blind-CQ rung on or off ([`blind_cq`](Self::blind_cq)).
+    #[cfg(feature = "cells-ap")]
+    pub(in crate::ft8) const fn with_blind_cq(self, blind_cq: bool) -> PassCtx {
+        PassCtx { blind_cq, ..self }
     }
 
     /// This context with the OSD fallback's timing and the candidate's search hard-sync count set.

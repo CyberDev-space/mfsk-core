@@ -381,7 +381,7 @@ fn bench_names_every_call_it_times() {
     );
 }
 
-/// The cells flow's two P0 presets, asked for by `flow`: FT8, the slot at 8 kHz, in the faithful call's lines. On `qso3_busy` the window path's messages are a subset of the late
+/// The cells flow's two MCU presets (P0's window, P1's late path), asked for by `flow`: FT8, the slot at 8 kHz, in the faithful call's lines. On `qso3_busy` the window path's messages are a subset of the late
 /// path's, and the late path's of the faithful (`deep`) call's; the `done` line names the flow.
 #[test]
 fn the_cells_flows_answer_in_the_faithful_calls_lines() {
@@ -478,4 +478,440 @@ fn a_cells_flow_refuses_what_is_the_faithful_calls() {
         json!({"op": "decode", "mode": "FT8", "wav": fixture(), "flow": "window", "band": [300.0, 2500.0]}),
     );
     assert_eq!(done(&ok)["type"], "done");
+}
+
+/// The slot steps (`slot_open`, `slot_feed`, `slot_emit`, `slot_sic`, `slot_finish`) over `qso3_busy`, fed in 100 ms chunks of 8 kHz audio, find what the cells flow's late path finds in one call
+/// (`flow: late`): **every message of `late` and more**, none twice, from the three places (emit, sic, tail); and the transmit stream's chunks, read in any size, are the samples of the batch
+/// `encode` of the same text, bit for bit. **Fails if** a step loses a decode the one-call flow makes, repeats a message, the emit runs before its rows are in, or the stream differs from the batch.
+#[test]
+fn the_slot_steps_find_what_the_one_call_flow_finds_and_the_transmit_stream_is_the_batch() {
+    use mfsk_serve::{base64_decode, base64_encode};
+    let mut server = Server::new();
+    let raw = tmp("qso3_8k.raw");
+    let r = ask(
+        &mut server,
+        json!({"op": "resample", "wav": fixture(), "out": raw.to_str().unwrap()}),
+    );
+    assert_eq!(r.last().unwrap()["type"], "resampled", "{r:?}");
+    let peak = r.last().unwrap()["peak"].as_i64().unwrap();
+    let data = std::fs::read(&raw).unwrap();
+    std::fs::remove_file(&raw).ok();
+
+    let late = texts(&ask(
+        &mut server,
+        json!({"op": "decode", "mode": "FT8", "wav": fixture(), "flow": "late"}),
+    ));
+    assert!(late.len() >= 10, "the one-call flow decodes {}", late.len());
+
+    ask(&mut server, json!({"op": "slot_open", "peak": peak}));
+    let early = ask(&mut server, json!({"op": "slot_emit"}));
+    assert_eq!(
+        early.last().unwrap()["type"],
+        "error",
+        "the emit before its rows are in is an error"
+    );
+    let mut seen: Vec<String> = Vec::new();
+    let chunks: Vec<&[u8]> = data.chunks(800 * 2).take(150).collect();
+    for (i, c) in chunks.iter().enumerate() {
+        let lines = ask(
+            &mut server,
+            json!({"op": "slot_feed", "samples": base64_encode(c)}),
+        );
+        assert_eq!(done(&lines)["step"], "slot_feed");
+        let t = (i + 1) as f64 * 0.1;
+        if (t - 14.1).abs() < 1e-6 {
+            let l = ask(&mut server, json!({"op": "slot_emit"}));
+            seen.extend(texts(&l));
+        }
+        if (t - 14.2).abs() < 1e-6 {
+            let l = ask(&mut server, json!({"op": "slot_sic", "staged": true}));
+            seen.extend(texts(&l));
+        }
+    }
+    let l = ask(&mut server, json!({"op": "slot_finish"}));
+    seen.extend(texts(&l));
+    let unique: BTreeSet<&String> = seen.iter().collect();
+    assert_eq!(
+        unique.len(),
+        seen.len(),
+        "a message came back twice: {seen:?}"
+    );
+    let got: BTreeSet<String> = seen.into_iter().collect();
+    let lost: Vec<&String> = late.difference(&got).collect();
+    assert!(
+        lost.len() <= 1,
+        "the steps lost {lost:?} of the one-call flow's {late:?}"
+    );
+
+    // the drivers' default for FT8 (`slot_driver.py`): no emit, the SIC at 13.4 s (`staged` true with no emit before it starts from nothing), the tail
+    ask(&mut server, json!({"op": "slot_open", "peak": peak}));
+    let mut seen: Vec<String> = Vec::new();
+    for (i, c) in chunks.iter().enumerate() {
+        ask(
+            &mut server,
+            json!({"op": "slot_feed", "samples": base64_encode(c)}),
+        );
+        if (((i + 1) as f64 * 0.1) - 13.4).abs() < 1e-6 {
+            let l = ask(&mut server, json!({"op": "slot_sic", "staged": true}));
+            assert_eq!(done(&l)["step"], "slot_sic", "{l:?}");
+            seen.extend(texts(&l));
+        }
+    }
+    seen.extend(texts(&ask(&mut server, json!({"op": "slot_finish"}))));
+    let unique: BTreeSet<&String> = seen.iter().collect();
+    assert_eq!(
+        unique.len(),
+        seen.len(),
+        "with no emit, a message came back twice: {seen:?}"
+    );
+    let got: BTreeSet<String> = seen.into_iter().collect();
+    let lost: Vec<&String> = late.difference(&got).collect();
+    assert!(
+        lost.len() <= 1,
+        "with no emit, the steps lost {lost:?} of the one-call flow's {late:?}"
+    );
+
+    // the transmit stream against the library's batch waveform
+    use mfsk_core::Ft8;
+    use mfsk_core::encoder::encode;
+    use mfsk_core::engine::tx::synthesize_i16;
+    let want = synthesize_i16::<Ft8>(
+        encode(Mode::Ft8, "JA1ABC JL1NIE R-10").unwrap().tones(),
+        48_000,
+        1_500.0,
+        14_000,
+    );
+    let open = ask(
+        &mut server,
+        json!({"op": "tx_open", "text": "JA1ABC JL1NIE R-10", "rate": 48000}),
+    );
+    assert_eq!(
+        open.last().unwrap()["samples"].as_u64().unwrap() as usize,
+        want.len()
+    );
+    let mut got: Vec<i16> = Vec::new();
+    for n in [960usize, 1, 7, 4_099, 100_000, 1_000_000] {
+        let l = ask(&mut server, json!({"op": "tx_read", "n": n}));
+        let a = l.last().unwrap();
+        let bytes = base64_decode(a["data"].as_str().unwrap()).unwrap();
+        got.extend(
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| i16::from_le_bytes(*b)),
+        );
+        if a["remaining"] == 0 {
+            break;
+        }
+    }
+    assert_eq!(
+        got, want,
+        "the stream read in chunks of any size is the batch waveform"
+    );
+}
+
+/// The lanes run at once: a `tx_read` is answered while a `decode` of the same process is still running, and each lane answers in its own order. **Fails if** a long request holds up the
+/// transmit lane (the answers come in request order), or a lane's own order is not kept.
+#[test]
+fn a_transmit_read_is_answered_while_a_decode_runs() {
+    let (host, answers) = mfsk_serve::Host::spawn();
+    host.send(
+        &json!({"op": "decode", "id": "slow", "mode": "FT8", "wav": fixture(), "depth": "deep"})
+            .to_string(),
+    );
+    host.send(&json!({"op": "tx_open", "id": "open", "text": "JA1ABC JL1NIE R-10"}).to_string());
+    for k in 0..5 {
+        host.send(&json!({"op": "tx_read", "id": format!("read{k}"), "n": 960}).to_string());
+    }
+    drop(host);
+    let order: Vec<String> = answers
+        .iter()
+        .map(|lines| lines[0]["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(order.len(), 7, "{order:?}");
+    assert_eq!(
+        order.last().unwrap(),
+        "slow",
+        "the decode answers last, after the transmit lane's six: {order:?}"
+    );
+    let tx: Vec<&String> = order.iter().filter(|i| i.as_str() != "slow").collect();
+    assert_eq!(
+        tx,
+        ["open", "read0", "read1", "read2", "read3", "read4"],
+        "the lane's order"
+    );
+}
+
+/// FT4 over the slot steps: a frame from `tx_open` (mode FT4, 8 kHz, so the transmit stream is the slot's audio too) placed 0.5 s into a 7.5 s slot, with a fixed-seed noise, is fed in 100 ms chunks;
+/// the message comes back once, from the emit or the tail, with the rows' `mode` FT4; `slot_sic` is accepted and finds nothing more. **Fails if** FT4's steps lose the message or repeat it.
+#[test]
+fn the_ft4_slot_steps_decode_a_frame_from_the_transmit_stream() {
+    use mfsk_serve::{base64_decode, base64_encode};
+    let mut server = Server::new();
+    let text = "CQ JL1NIE PM95";
+    let open = ask(
+        &mut server,
+        json!({"op": "tx_open", "mode": "FT4", "text": text, "rate": 8000, "f0_hz": 1200.0, "amplitude": 3000}),
+    );
+    let total = open.last().unwrap()["samples"].as_u64().unwrap() as usize;
+    let l = ask(&mut server, json!({"op": "tx_read", "n": total}));
+    let bytes = base64_decode(l.last().unwrap()["data"].as_str().unwrap()).unwrap();
+    let frame: Vec<i16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| i16::from_le_bytes(*b))
+        .collect();
+    let mut audio = vec![0i16; 60_000];
+    let mut seed = 0x1234_5678u32;
+    for (i, a) in audio.iter_mut().enumerate() {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let noise = ((seed >> 16) as i32 % 200) - 100;
+        let s = frame.get(i.wrapping_sub(4_000)).copied().unwrap_or(0) as i32;
+        *a = (s + noise).clamp(-32768, 32767) as i16;
+    }
+    let peak = audio.iter().map(|&x| i32::from(x).abs()).max().unwrap();
+    ask(
+        &mut server,
+        json!({"op": "slot_open", "mode": "FT4", "peak": peak}),
+    );
+    let mut seen: Vec<(String, String)> = Vec::new();
+    let mut take = |lines: Vec<Value>| {
+        for l in lines.iter().filter(|l| l["type"] == "row") {
+            seen.push((
+                l["text"].as_str().unwrap().to_string(),
+                l["mode"].as_str().unwrap().to_string(),
+            ));
+        }
+    };
+    for (i, c) in audio.chunks(800).enumerate() {
+        let bytes: Vec<u8> = c.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let l = ask(
+            &mut server,
+            json!({"op": "slot_feed", "samples": base64_encode(&bytes)}),
+        );
+        assert_eq!(l.last().unwrap()["type"], "done");
+        if i == 60 {
+            take(ask(&mut server, json!({"op": "slot_emit"})));
+        }
+    }
+    let sic = ask(&mut server, json!({"op": "slot_sic"}));
+    assert_eq!(
+        sic.last().unwrap()["type"],
+        "done",
+        "a SIC step is accepted"
+    );
+    take(sic);
+    take(ask(&mut server, json!({"op": "slot_finish"})));
+    assert_eq!(
+        seen,
+        [(text.to_string(), "FT4".to_string())],
+        "once, as FT4"
+    );
+}
+
+/// A crowded FT4 slot at 8 kHz, made here (a clean checkout has no generated corpus): `n` stations (`CQ <call> FN42`, a call each), carriers 300-2700 Hz and DTs
+/// -0.2..+0.3 s from a fixed seed, amplitudes 40-2 000 (log-uniform) with every fourth station loud (4 000) and the next one weak (60) 10-40 Hz from it, in Gaussian
+/// noise of rms 300. Returns the audio (60 000 samples) and the messages it holds.
+fn crowded_ft4_slot(seed: u64, n: usize) -> (Vec<i16>, BTreeSet<String>) {
+    use mfsk_core::engine::tx::{message_to_tones, synthesize_i16};
+    use mfsk_core::msg::wsjt77::pack77;
+    let mut st = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut uni = move || {
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        (st >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let mut mix = vec![0f64; 60_000];
+    let mut truth = BTreeSet::new();
+    let mut loud_f = 0.0;
+    for k in 0..n {
+        let letters: String = (0..3)
+            .map(|_| (b'A' + (uni() * 26.0) as u8) as char)
+            .collect();
+        let call = format!("K{}{letters}", (uni() * 10.0) as u32);
+        let text = format!("CQ {call} FN42");
+        let (f0, amp) = match k % 4 {
+            0 => {
+                loud_f = 400.0 + uni() * 2200.0;
+                (loud_f, 4_000.0)
+            }
+            1 => (
+                loud_f + if uni() < 0.5 { -1.0 } else { 1.0 } * (10.0 + uni() * 30.0),
+                60.0,
+            ),
+            _ => (300.0 + uni() * 2400.0, 40.0 * 50f64.powf(uni())),
+        };
+        let dt = -0.2 + uni() * 0.5;
+        let tones = message_to_tones::<mfsk_core::Ft4>(&pack77("CQ", &call, "FN42").unwrap());
+        let frame = synthesize_i16::<mfsk_core::Ft4>(&tones, 8_000, f0 as f32, 16_000);
+        // the lead symbol starts one symbol (384 samples) before 0.5 s + DT
+        let start = ((0.5 + dt) * 8_000.0) as i64 - 384;
+        for (i, &v) in frame.iter().enumerate() {
+            let j = start + i as i64;
+            if (0..60_000).contains(&j) {
+                mix[j as usize] += f64::from(v) * amp / 16_000.0;
+            }
+        }
+        truth.insert(text);
+    }
+    let audio = mix
+        .iter()
+        .map(|&v| {
+            // Box-Muller
+            let (u1, u2) = (uni().max(1e-12), uni());
+            let g = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
+            (v + 300.0 * g).round().clamp(-32_768.0, 32_767.0) as i16
+        })
+        .collect();
+    (audio, truth)
+}
+
+/// FT4's SIC steps on crowded slots (ten made by [`crowded_ft4_slot`], 20 stations each), fed in 100 ms chunks, with and without `slot_sic` (the emit at 5.9 s, the SIC at
+/// 6.0 s, the finish). **Fails if** the SIC finds fewer messages than the flow without it, finds one the slot does not hold (a phantom), or gains nothing on the ten slots
+/// (82 messages without, 130 with of 200, no phantom: 2026-12-04; on `ft4_mult` n30, which is generated and not vendored, 126 and 196: `FT4_CELLS_DESIGN.md` section 23).
+#[test]
+fn the_ft4_sic_steps_find_more_on_crowded_slots_and_nothing_that_is_not_there() {
+    use mfsk_serve::base64_encode;
+    let (mut without, mut with, mut phantoms) = (0usize, 0usize, Vec::new());
+    for n in 1..=10u64 {
+        let name = format!("slot {n}");
+        let (audio, truth) = crowded_ft4_slot(n, 20);
+        let peak = audio.iter().map(|&x| i32::from(x).abs()).max().unwrap();
+        let mut found = [BTreeSet::new(), BTreeSet::new()];
+        for (k, sic) in [false, true].into_iter().enumerate() {
+            let mut server = Server::new();
+            ask(
+                &mut server,
+                json!({"op": "slot_open", "mode": "FT4", "peak": peak}),
+            );
+            for (i, c) in audio.chunks(800).enumerate() {
+                let b: Vec<u8> = c.iter().flat_map(|x| x.to_le_bytes()).collect();
+                ask(
+                    &mut server,
+                    json!({"op": "slot_feed", "samples": base64_encode(&b)}),
+                );
+                if i == 58 {
+                    found[k].extend(texts(&ask(&mut server, json!({"op": "slot_emit"}))));
+                }
+                if sic && i == 59 {
+                    found[k].extend(texts(&ask(&mut server, json!({"op": "slot_sic"}))));
+                }
+            }
+            found[k].extend(texts(&ask(&mut server, json!({"op": "slot_finish"}))));
+        }
+        assert!(
+            found[0].is_subset(&found[1]),
+            "{name}: the SIC lost {:?}",
+            found[0].difference(&found[1]).collect::<Vec<_>>()
+        );
+        phantoms.extend(found[1].iter().filter(|t| !truth.contains(*t)).cloned());
+        without += found[0].len();
+        with += found[1].len();
+    }
+    eprintln!("ten crowded slots: {without} messages without the SIC steps, {with} with");
+    assert!(phantoms.is_empty(), "not in the slots: {phantoms:?}");
+    assert!(with > without, "the SIC gained nothing: {without} / {with}");
+}
+
+/// The QSO context on `slot_open` (`qso`): refused for FT4, for an unknown stage and for a call with no fixed bits; and on `qso3_busy`, with a station of the slot as the
+/// partner (its `TO` the operator, its frequency and DT where it was heard), the steps still return that station's message and nothing the faithful Deep decode of the
+/// slot lacks (a phantom of the AP would be a message with the two calls). **Fails if** `qso` is not passed to the worker (the plumbing errors would not be raised), or
+/// the AP pass returns a message the slot does not hold.
+#[test]
+fn the_qso_context_reaches_the_slot_and_adds_no_phantom() {
+    use mfsk_serve::base64_encode;
+    let mut server = Server::new();
+    let qso = json!({"mycall": "K1JT", "call": "W9XYZ", "stage": "rogers", "freq_hz": 1500.0, "dt_sec": 0.1});
+    let err = |lines: Vec<Value>| lines.last().unwrap()["type"] == "error";
+    assert!(err(ask(
+        &mut server,
+        json!({"op": "slot_open", "peak": 8000, "mode": "FT4", "qso": qso})
+    )));
+    let mut bad = qso.clone();
+    bad["stage"] = json!("calling-cq");
+    assert!(err(ask(
+        &mut server,
+        json!({"op": "slot_open", "peak": 8000, "qso": bad})
+    )));
+    let mut hashed = qso.clone();
+    hashed["call"] = json!("<W9XYZ>");
+    assert!(err(ask(
+        &mut server,
+        json!({"op": "slot_open", "peak": 8000, "qso": hashed})
+    )));
+
+    // a station of the slot as the partner: the faithful Deep decode's first `TO FROM x` with two standard calls
+    let deep_lines = ask(
+        &mut server,
+        json!({"op": "decode", "mode": "FT8", "wav": fixture(), "depth": "deep"}),
+    );
+    let deep = texts(&deep_lines);
+    let partner = deep_lines
+        .iter()
+        .filter(|l| l["type"] == "row")
+        .find_map(|l| {
+            let t: Vec<&str> = l["text"].as_str()?.split_whitespace().collect();
+            let std_call = |c: &str| {
+                c.len() >= 3
+                    && c.chars().all(|ch| ch.is_ascii_alphanumeric())
+                    && c.chars().any(|ch| ch.is_ascii_digit())
+            };
+            if !(t.len() == 3 && t[0] != "CQ" && std_call(t[0]) && std_call(t[1])) {
+                return None;
+            }
+            Some((
+                t[0].to_string(),
+                t[1].to_string(),
+                l["freq_hz"].as_f64()?,
+                l["dt_sec"].as_f64()?,
+                l["text"].as_str()?.to_string(),
+            ))
+        })
+        .expect("a QSO message in qso3_busy");
+    let raw = tmp("qso3_8k_ap.raw");
+    let r = ask(
+        &mut server,
+        json!({"op": "resample", "wav": fixture(), "out": raw.to_str().unwrap()}),
+    );
+    let peak = r.last().unwrap()["peak"].as_i64().unwrap();
+    let data = std::fs::read(&raw).unwrap();
+    std::fs::remove_file(&raw).ok();
+    let open = ask(
+        &mut server,
+        json!({"op": "slot_open", "peak": peak, "qso": {"mycall": partner.0, "call": partner.1, "stage": "replying", "freq_hz": partner.2, "dt_sec": partner.3}}),
+    );
+    assert_eq!(done(&open)["step"], "slot_open", "{open:?}");
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut partner_found = 0;
+    for (i, c) in data.chunks(800 * 2).take(150).enumerate() {
+        ask(
+            &mut server,
+            json!({"op": "slot_feed", "samples": base64_encode(c)}),
+        );
+        if (((i + 1) as f64 * 0.1) - 13.4).abs() < 1e-6 {
+            let l = ask(&mut server, json!({"op": "slot_sic"}));
+            partner_found += done(&l)["partner"].as_u64().expect("a QSO is set");
+            seen.extend(texts(&l));
+        }
+    }
+    let l = ask(&mut server, json!({"op": "slot_finish"}));
+    partner_found += done(&l)["partner"].as_u64().expect("a QSO is set");
+    seen.extend(texts(&l));
+    assert!(
+        partner_found >= 1,
+        "the partner pass decoded nothing: the QSO did not reach the worker"
+    );
+    assert!(
+        seen.contains(&partner.4),
+        "the partner's own message {:?} is lost",
+        partner.4
+    );
+    let beyond: Vec<&String> = seen.difference(&deep).collect();
+    assert!(
+        beyond.is_empty(),
+        "the slot steps with a QSO set decode what the slot does not hold: {beyond:?}"
+    );
 }

@@ -69,6 +69,10 @@ pub mod sync;
 #[cfg(any(feature = "fft-rustfft", feature = "fft-extern"))]
 pub mod sync2d;
 pub mod tx;
+// `sin` / `cos` without libm's large-argument reduction under no_std (`trig.rs`'s doc)
+#[cfg(all(feature = "cells-flow", feature = "ft8"))]
+pub(crate) mod small_sort;
+pub(crate) mod trig;
 
 pub use protocol::{
     BpKind, DecodeContext, FecCodec, FecOpts, FecResult, FrameLayout, LlrTail, MessageCodec,

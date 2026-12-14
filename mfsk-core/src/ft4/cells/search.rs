@@ -4,7 +4,7 @@
 use alloc::vec::Vec;
 
 use super::store::Ft4Cells;
-use super::{CARRIER_BIN_MAX, CARRIER_BIN_MIN, HOP, ROWS_PER_SYMBOL, TONE_BINS};
+use super::{CARRIER_BIN_MAX, CARRIER_BIN_MIN, Ft4Rate, HOP, ROWS_PER_SYMBOL, TONE_BINS};
 
 /// The four sync blocks, `(first symbol, tones)`: `FT4_SYNC_BLOCKS` (WSJT-X `genft4.f90`'s `icos4a..d`).
 pub(super) const COSTAS: [(usize, [usize; 4]); 4] = [
@@ -15,7 +15,7 @@ pub(super) const COSTAS: [(usize, [usize; 4]); 4] = [
 ];
 
 /// Start rows searched: symbol 0's frame starts `r0 * HOP` samples into the slot, from -1 152 to 20 160 samples (-0.10 .. 1.68 s,
-/// `DT` -0.60 .. +1.18; the probe's range, `ft4_cells_probe.rs`).
+/// `DT` -0.60 .. +1.18; the probe's range, `ft4_cells_probe.rs`). Rows of 24 ms at either rate, so the same rows at 8 kHz.
 const R0_MIN: i64 = -1152 / HOP as i64;
 const R0_MAX: i64 = 20_160 / HOP as i64;
 
@@ -31,16 +31,29 @@ pub struct Ft4CellsCand {
     pub carrier_bin: usize,
     pub row0: i64,
     pub score: i32,
+    /// The rate of the store it was found in: where its rows are in samples.
+    rate: Ft4Rate,
 }
 
 impl Ft4CellsCand {
-    /// A candidate made by hand (a board bench replaying the host's search, a test).
+    /// A candidate made by hand (a board bench replaying the host's search, a test), of a 12 kHz store.
     pub const fn new(carrier_bin: usize, row0: i64, score: i32) -> Self {
         Self {
             carrier_bin,
             row0,
             score,
+            rate: Ft4Rate::Hz12000,
         }
+    }
+
+    /// The candidate as one of a store at `rate` (the same carrier and row; its samples at that rate).
+    pub const fn at_rate(self, rate: Ft4Rate) -> Self {
+        Self { rate, ..self }
+    }
+
+    /// The audio rate of its store.
+    pub const fn rate(&self) -> Ft4Rate {
+        self.rate
     }
 
     /// The carrier, Hz.
@@ -50,7 +63,7 @@ impl Ft4CellsCand {
 
     /// The sample where symbol 0 starts.
     pub fn start_sample(&self) -> i64 {
-        self.row0 * HOP as i64
+        self.row0 * self.rate.hop() as i64
     }
 
     /// The last row the candidate's score reads, plus one: the candidate can be decoded early once the store has this many rows.
@@ -84,7 +97,7 @@ fn score_at(cells: &Ft4Cells, b: usize, r0: i64) -> i32 {
 /// neighbourhood scores high around its peak and is suppressed, so more positions than candidates are needed.
 const KEEP_FACTOR: usize = 12;
 
-/// The best `n` positions of the filled rows, best first, each at least [`SUPPRESS_BINS`] bins or [`SUPPRESS_ROWS`] rows from a
+/// The best `n` positions of the filled rows, best first, each at least `SUPPRESS_BINS` bins or `SUPPRESS_ROWS` rows from a
 /// better one. Rows not yet filled are left out of a score (a store still growing gives the score so far).
 ///
 /// Ordered by score, then by the scan's order (carrier, then row). Only the best `KEEP_FACTOR x n` positions are held (8.6 kB for 30,
@@ -128,21 +141,26 @@ fn best_positions(cells: &Ft4Cells, keep: usize) -> Vec<Ft4CellsCand> {
         }
     }
     let rows = (R0_MAX - R0_MIN + 1) as u32;
-    let mut v: Vec<Ft4CellsCand> = heap
-        .into_iter()
-        .map(|(Reverse(score), o)| Ft4CellsCand {
-            carrier_bin: CARRIER_BIN_MIN + (o / rows) as usize,
-            row0: R0_MIN + (o % rows) as i64,
-            score,
-        })
-        .collect();
-    // score descending, then scan order (carrier, then row): what the full sort's stability gave
-    v.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then(a.carrier_bin.cmp(&b.carrier_bin))
-            .then(a.row0.cmp(&b.row0))
-    });
+    // score descending, then scan order (carrier, then row): what the full sort's stability gave. The heap's key is that order
+    // reversed and total (`order` is distinct per position), so its pops, worst first, written from the back are the sorted
+    // list: no `sort_by` (its merge-sort, 436 bytes of the armv7a FT4 image, `docs/notes/ICAP_FIT.md`).
+    let blank = Ft4CellsCand {
+        carrier_bin: 0,
+        row0: 0,
+        score: 0,
+        rate: cells.rate(),
+    };
+    let mut v: Vec<Ft4CellsCand> = alloc::vec![blank; heap.len()];
+    for slot in v.iter_mut().rev() {
+        if let Some((Reverse(score), o)) = heap.pop() {
+            *slot = Ft4CellsCand {
+                carrier_bin: CARRIER_BIN_MIN + (o / rows) as usize,
+                row0: R0_MIN + (o % rows) as i64,
+                score,
+                rate: cells.rate(),
+            };
+        }
+    }
     v
 }
 
@@ -173,6 +191,7 @@ pub fn search_all_positions(cells: &Ft4Cells, n: usize) -> Vec<Ft4CellsCand> {
                 carrier_bin: b,
                 row0: r0,
                 score: score_at(cells, b, r0),
+                rate: cells.rate(),
             });
         }
     }

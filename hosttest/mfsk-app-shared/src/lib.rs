@@ -16,6 +16,8 @@
 //! needs `esp_idf_svc`, it does not belong.
 
 /// Unix-epoch → UTC calendar time — pure integer arithmetic, no I/O.
+extern crate alloc;
+
 #[path = "../../../embedded-poc/mfsk-app-shared/src/civil_time.rs"]
 pub mod civil_time;
 
@@ -84,6 +86,14 @@ pub mod grid_state;
 #[path = "../../../embedded-poc/mfsk-app-shared/src/activator.rs"]
 pub mod activator;
 
+/// The caller-side QSO state machine (answers one station's CQ and works it to the log), the activator's other half.
+#[path = "../../../embedded-poc/mfsk-app-shared/src/hunter.rs"]
+pub mod hunter;
+
+/// When an FT8 transmission happens (own slots, the decision's slot, the send time into a buffering transmitter, a late frame's cut): integer arithmetic.
+#[path = "../../../embedded-poc/mfsk-app-shared/src/tx_plan.rs"]
+pub mod tx_plan;
+
 /// ADIF records and `ALL.TXT` lines — pure formatting; what they are
 /// checked against is WSJT-X's own writers, since a log that does not
 /// merge into WSJT-X's is a log someone has to retype.
@@ -96,11 +106,24 @@ pub mod all_txt;
 #[path = "../../../embedded-poc/mfsk-app-shared/src/heard_queue.rs"]
 pub mod heard_queue;
 
+/// The board's web UI core: bounded HTTP parse, a ring of the latest decodes, the JSON and the page. No `alloc`, no dependency.
+#[path = "../../../embedded-poc/mfsk-app-shared/src/web_ui.rs"]
+pub mod web_ui;
+
+/// The QSO machines of one station as one value, moved out of `rp2350-wifi/src/qso.rs` so the Pico and the Zero 2 W run the same logic.
+#[path = "../../../embedded-poc/mfsk-app-shared/src/session.rs"]
+pub mod session;
+
 /// Icom CI-V framing — the bytes both the StickS3 (BLE) and the CoreS3
 /// (USB CDC) exchange with an IC-705, tested where tests run rather
 /// than on a radio.
 #[path = "../../../embedded-poc/mfsk-app-shared/src/civ_frame.rs"]
 pub mod civ_frame;
+
+/// Placing the radio's GPS second on the board's clock — pure arithmetic over readings (the CI-V
+/// `23 00` reply's date is parsed in [`civ_frame`]).
+#[path = "../../../embedded-poc/mfsk-app-shared/src/gps_edge.rs"]
+pub mod gps_edge;
 
 /// The FT8/FT4 decoded-row list. Pulled in as a `ui` module tree so
 /// the file's own `crate::ui::state::...` paths resolve unchanged.
@@ -216,6 +239,40 @@ mod activator_pack_tests {
                         "{my}: {want}"
                     );
                 }
+            }
+        }
+    }
+
+    /// The hunter's messages (a grid to a portable call, the reports, the sign-offs) through the same packer. **Fails if** one does not
+    /// pack, or reads back as anything but what was meant.
+    #[test]
+    fn every_hunter_message_packs_and_reads_back_as_sent() {
+        use super::activator::Heard;
+        use super::hunter::Hunter;
+        for (my, them) in [("JL1NIE", "W1AW"), ("JL1NIE/P", "JA1ABC/P")] {
+            let mut hu = Hunter::new(Config::new(my, "PM95"));
+            assert!(hu.call(them, "FN31", -7));
+            let mut sent = vec![hu.decide(0, &[]).tx.unwrap()];
+            for (p, ex) in [(1, "-12"), (2, "RR73")] {
+                let h = Heard::parse(my, my, them, ex, -9).unwrap();
+                sent.push(hu.decide(p, &[h]).tx.unwrap());
+            }
+            let mut hu = Hunter::new(Config::new(my, "PM95"));
+            hu.call(them, "", 3);
+            hu.decide(0, &[]);
+            for (p, ex) in [(1, "FN31"), (2, "R+01")] {
+                let h = Heard::parse(my, my, them, ex, 3).unwrap();
+                sent.push(hu.decide(p, &[h]).tx.unwrap());
+            }
+            let cfg = hu.config().clone();
+            let texts: Vec<String> = sent.iter().map(|m| m.text(&cfg).to_string()).collect();
+            assert_eq!(texts.len(), 5);
+            for (m, want) in sent.iter().zip(&texts) {
+                assert_eq!(
+                    round_trip(&cfg, m).as_deref(),
+                    Some(want.as_str()),
+                    "{my}: {want}"
+                );
             }
         }
     }
