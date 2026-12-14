@@ -1829,12 +1829,15 @@ fn list_decode_wanted<Pol: MessagePolicy>(req: &DecodeRequest<'_, Ft8, Pol>) -> 
 
 /// `ft8_decode.f90:250-305`: after the ladder, the a7 and a8 list decoders
 /// ([`crate::ft8::list_decode`]), appended to `results` and reported through
-/// `on_result` like any decode. `audio` and `cache` are what they run on.
+/// `on_result` like any decode. `audio` and `cache` are what they run on. With
+/// [`DecodeRequest::list_budget`] they keep to that budget, and `report` says so when it
+/// stopped them.
 fn list_decode_tail<Pol: MessagePolicy>(
     req: &DecodeRequest<'_, Ft8, Pol>,
     audio: &[i16],
     cache: &[num_complex::Complex<f32>],
     results: &mut Vec<DecodeResult>,
+    report: &mut BudgetReport,
 ) {
     let input = crate::ft8::list_decode::ListDecodeInput {
         audio,
@@ -1844,13 +1847,15 @@ fn list_decode_tail<Pol: MessagePolicy>(
         known: req.known,
         grid_rr73: req.grid_rr73,
         np2: req.audio_end.map(crate::ft8::refine_fine::np2_of_audio),
+        keep_going: req.list_budget,
     };
-    let new = crate::ft8::list_decode::run(&input, results, |r| {
+    let (new, stopped) = crate::ft8::list_decode::run(&input, results, |r| {
         if let Some(cb) = req.on_result {
             cb(r);
         }
     });
     results.extend(new);
+    report.exhausted |= stopped;
 }
 
 impl<'a, Pol: MessagePolicy> DecodeRequest<'a, Ft8, Pol> {
@@ -1902,6 +1907,22 @@ impl<'a, Pol: MessagePolicy> DecodeRequest<'a, Ft8, Pol> {
     /// Not set by default: `NP2` and the position-by-position sum, as WSJT-X.
     pub fn audio_end(mut self, samples: usize) -> Self {
         self.audio_end = Some(samples);
+        self
+    }
+
+    /// A budget for the a7 and a8 list decoders: `check` is asked before each message of
+    /// the a7 list and before a8, and once it says no nothing more of the lists is looked
+    /// for and the outcome's report says a budget ran out ([`BudgetReport::exhausted`]).
+    /// Without it they ask nothing and run to the end whatever [`Self::budget`] says, after
+    /// a ladder it cut short as well: `ft8_decode.f90` has no budget.
+    ///
+    /// The check of [`Self::budget`] given here too holds the whole decode to the one
+    /// budget. One that says no later leaves the lists a time of their own, which a ladder
+    /// that used up its budget cannot take from them: a message of the list costs a fine
+    /// sync and a set of symbol spectra, and finds what the ladder's last candidates
+    /// seldom do.
+    pub fn list_budget(mut self, check: crate::engine::frame::BudgetCheck<'a>) -> Self {
+        self.list_budget = Some(check);
         self
     }
 }
@@ -1956,9 +1977,9 @@ impl FrameDecodable for Ft8 {
             req.eme_delay,
             req.given_candidates,
         );
-        let mut results = results;
+        let (mut results, mut budget) = (results, budget);
         if list_decode_wanted(req) {
-            list_decode_tail(req, req.audio, &fft_cache, &mut results);
+            list_decode_tail(req, req.audio, &fft_cache, &mut results, &mut budget);
         }
         DecodeOutcome::new(results, FftCache(fft_cache), budget)
     }
@@ -2004,7 +2025,7 @@ impl SupportsSicRounds for Ft8 {
             let mut results = results;
             if list_decode_wanted(req) {
                 let cache = build_fft_cache(req.audio);
-                list_decode_tail(req, req.audio, &cache, &mut results);
+                list_decode_tail(req, req.audio, &cache, &mut results, &mut budget.report);
             }
             DecodeOutcome::new(results, fft_cache, budget.report)
         } else {
@@ -2039,7 +2060,7 @@ impl SupportsSicRounds for Ft8 {
             let mut results = results;
             if list_decode_wanted(req) {
                 let cache = build_fft_cache(req.audio);
-                list_decode_tail(req, req.audio, &cache, &mut results);
+                list_decode_tail(req, req.audio, &cache, &mut results, &mut budget.report);
             }
             DecodeOutcome::new(results, fft_cache, budget.report)
         }
@@ -2147,7 +2168,13 @@ impl<'a, Pol: MessagePolicy> DecodeRequest<'a, Ft8, Pol> {
                 .iter()
                 .map(|x| x.round().clamp(-32_768.0, 32_767.0) as i16)
                 .collect();
-            list_decode_tail(req, &residual16, fft_cache.as_slice(), &mut results);
+            list_decode_tail(
+                req,
+                &residual16,
+                fft_cache.as_slice(),
+                &mut results,
+                &mut budget.report,
+            );
         }
         DecodeOutcome::new(results, fft_cache, budget.report)
     }

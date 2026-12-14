@@ -92,3 +92,35 @@ the same hypothesis on a later LLR set, with 14 to 24 hard errors in place of 26
 | Switch | What it adds |
 |---|---|
 | `msg::ap::ApHint::max_errors` (`with_max_errors`) | `Some(n)`: a find under one of the hint's hypotheses (passes 5 to 11 and 13) with more than `n` hard errors is refused where it is made, and the loop goes on. It only tightens the decoder's own bound, and the blind `CQ` (pass 12) keeps that one. FT8's ladder (`ft8b.f90`); the generic pipeline of FT4 and FST4 does not read it |
+
+### A budget for the list decoders (`list_budget`)
+
+`ft8_decode.f90` has no budget: a7 looks for every message of its table and a8 follows it,
+whatever the time. Here a decode has one (`SlotInput::budget`), asked before each candidate,
+and the a7 and a8 tail did not ask it. After candidates the budget had cut short, the
+candidates in hand were finished and then the whole a7 list was read: some tens of messages on
+a busy band, each a fine sync and a set of symbol spectra.
+
+Measured on 60 consecutive periods of a busy 20 m band, one thread, with a deadline the
+candidates do not meet (0.4 s on a fast core, 0.9 s on a slow one):
+
+| What is asked | Fast core | Slow core |
+|---|---|---|
+| the candidates ask the deadline, the lists nothing, as before: the decode returns after the deadline by | 17 ms on average, 27 ms at most | 27 ms, 47 ms |
+| the lists ask it too: after the deadline by | 5 ms, 9 ms | 8 ms, 19 ms |
+| and the 60 decodes have of their messages | 1893 of 2050 | 1914 of 2079 |
+| the candidates are stopped 50 ms before the deadline, the lists at it: the decode returns before the deadline by | 33 ms on average, 21 ms at the least | 23 ms, 6 ms |
+| and the 60 decodes have of their messages | 2023 and 2024 of 2060 and 2068 | 2053 of 2068 |
+
+The plain cure, the lists asking the check the candidates ask, brings the decode back as soon
+as the candidates in hand are done, and costs what the lists would have found: a stopped
+decode reads no list at all. And the list is the cheap part. Its dozen milliseconds gave 157
+messages on those 60 periods, where the last 50 ms of the candidates gave 40. So the lists
+take a budget of their own. A caller with a deadline gives the candidates a check that says no
+a little before it, and the lists one that says no at it: the candidates in hand are finished
+and the list is read in the time left, and the decode is back by the deadline.
+
+| Switch | What it adds |
+|---|---|
+| `decoder::SlotInput::list_budget` | a check asked before each message of the a7 list and before a8; once it says no nothing more of the lists is looked for, and the result says a budget ran out (`BudgetReport::exhausted`). The same check as `budget` holds the whole decode to the one budget. `None`, the default: the lists ask nothing, as before |
+| `DecodeRequest::<Ft8>::list_budget` | the same on a request |

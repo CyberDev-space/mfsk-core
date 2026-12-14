@@ -161,6 +161,14 @@ pub struct SlotInput<'a> {
     /// Every mode polls it (WSPR, JT9, JT65 and Q65 since #593), except Q65's
     /// averaged decode, whose unit is a whole period.
     pub budget: Option<BudgetCheck<'a>>,
+    /// FT8: the budget of the a7 and a8 list decoders, which follow the candidates and do
+    /// not ask [`Self::budget`]. It is asked before each message of the a7 list and before
+    /// a8; once it says no nothing more of the lists is looked for, and
+    /// [`SlotResult::budget`] says a budget ran out. `None`, the default: they run to the
+    /// end, as those of `ft8_decode.f90` do, which has no budget. The same check as
+    /// `budget` holds the whole decode to one budget; one that says no later leaves the
+    /// lists a time of their own after the candidates'.
+    pub list_budget: Option<BudgetCheck<'a>>,
 }
 
 impl<'a> core::fmt::Debug for SlotInput<'a> {
@@ -169,6 +177,7 @@ impl<'a> core::fmt::Debug for SlotInput<'a> {
             .field("audio_len", &self.audio.len())
             .field("period", &self.period)
             .field("budget", &self.budget.is_some())
+            .field("list_budget", &self.list_budget.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -187,6 +196,7 @@ impl<'a> SlotInput<'a> {
             audio,
             period: None,
             budget: None,
+            list_budget: None,
         }
     }
 
@@ -197,6 +207,12 @@ impl<'a> SlotInput<'a> {
 
     pub fn budget(mut self, check: BudgetCheck<'a>) -> Self {
         self.budget = Some(check);
+        self
+    }
+
+    /// See [`Self::list_budget`].
+    pub fn list_budget(mut self, check: BudgetCheck<'a>) -> Self {
+        self.list_budget = Some(check);
         self
     }
 }

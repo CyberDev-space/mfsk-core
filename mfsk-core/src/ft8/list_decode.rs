@@ -826,6 +826,10 @@ pub(crate) struct ListDecodeInput<'a> {
     /// The baseband samples that hold audio, when the caller said where its audio ends
     /// (`DecodeRequest::<Ft8>::audio_end`): a7 searches and reads up to there.
     pub np2: Option<i32>,
+    /// The budget of the list decoders, when the caller gave one
+    /// (`DecodeRequest::<Ft8>::list_budget`): asked before each message of the a7 list and
+    /// before a8, and once it says no nothing more is looked for.
+    pub keep_going: Option<crate::engine::frame::BudgetCheck<'a>>,
 }
 
 fn result_of(
@@ -854,13 +858,16 @@ fn result_of(
 }
 
 /// Run a7, then a8, after the ladder's decodes `results`; returns the new decodes
-/// in the order `ft8_decode.f90` reports them. `on_new` sees each one as it is found.
+/// in the order `ft8_decode.f90` reports them, and whether the budget
+/// ([`ListDecodeInput::keep_going`]) stopped the run with something of the lists not
+/// looked for. `on_new` sees each decode as it is found.
 pub(crate) fn run(
     input: &ListDecodeInput<'_>,
     results: &[DecodeResult],
     mut on_new: impl FnMut(&DecodeResult),
-) -> Vec<DecodeResult> {
+) -> (Vec<DecodeResult>, bool) {
     let mut out: Vec<DecodeResult> = Vec::new();
+    let stopped = || input.keep_going.is_some_and(|keep_going| !keep_going());
     let seen = |m: &[u8; 77], out: &[DecodeResult]| {
         results
             .iter()
@@ -881,6 +888,9 @@ pub(crate) fn run(
         for k in 0..table.len() {
             if table[k].done {
                 continue;
+            }
+            if stopped() {
+                return (out, true);
             }
             let e = table[k].clone();
             let mut w = e.msg0.splitn(3, ' ');
@@ -916,6 +926,15 @@ pub(crate) fn run(
         }
     }
 
+    // The budget once more, where a8 has something to look for.
+    if try_a8
+        && input
+            .a8
+            .is_some_and(|(_, his, grid, _)| his.trim().len() >= 3 && grid.trim().len() >= 4)
+        && stopped()
+    {
+        return (out, true);
+    }
     if let Some((mycall, hiscall, hisgrid, nfqso)) = input.a8
         && try_a8
         && hiscall.trim().len() >= 3
@@ -941,7 +960,7 @@ pub(crate) fn run(
         on_new(&r);
         out.push(r);
     }
-    out
+    (out, false)
 }
 
 #[cfg(test)]

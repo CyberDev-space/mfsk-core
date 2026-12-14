@@ -925,6 +925,10 @@ pub struct DecodeRequest<'a, P: FrameDecodable, Pol: MessagePolicy = DefaultPoli
     /// `DecodeRequest::<Ft8>::audio_end`; `None` by default.
     #[cfg_attr(not(feature = "ft8"), allow(dead_code))]
     pub(crate) audio_end: Option<usize>,
+    /// FT8 only: the budget of the a7 and a8 list decoders. Set by
+    /// `DecodeRequest::<Ft8>::list_budget`; `None`, the default: they ask nothing.
+    #[cfg_attr(not(feature = "ft8"), allow(dead_code))]
+    pub(crate) list_budget: Option<BudgetCheck<'a>>,
     /// FT8 only: the caller's candidates (`Decoder::<Ft8>::decode_candidates`) in place of the coarse search's, in the single pass and in every round of a flat SIC. `None`: the search.
     #[cfg_attr(not(feature = "ft8"), allow(dead_code))]
     pub(crate) given_candidates: Option<&'a [crate::engine::sync::SyncCandidate]>,
@@ -982,6 +986,7 @@ impl<'a, P: FrameDecodable> DecodeRequest<'a, P, DefaultPolicy> {
             eme_delay: false,
             grid_rr73: false,
             audio_end: None,
+            list_budget: None,
             given_candidates: None,
             on_result: None,
             budget: None,
@@ -1304,6 +1309,7 @@ impl<'a, P: SupportsMessageFilter, Pol: MessagePolicy> DecodeRequest<'a, P, Pol>
             eme_delay: self.eme_delay,
             grid_rr73: self.grid_rr73,
             audio_end: self.audio_end,
+            list_budget: self.list_budget,
             given_candidates: self.given_candidates,
             on_result: self.on_result,
             budget: self.budget,

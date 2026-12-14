@@ -182,6 +182,93 @@ fn a7_looks_in_the_list_the_caller_gives() {
     assert!(listed(given.decode(&SlotInput::i16(&cur).period(4))).is_empty());
 }
 
+/// `SlotInput::list_budget`: the budget of the list decoders. Given none they ask nothing and
+/// run to the end, as those of `ft8_decode.f90` do, which has no budget. Given the check of
+/// the decode's own budget, one that lasts exactly as long as the candidates ask for stops
+/// the list before its first message, and the result says a budget ran out. Given a check of
+/// their own that lasts, the list is read to its end after candidates that were stopped at
+/// once.
+#[test]
+fn the_lists_keep_to_the_budget_they_are_given() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use mfsk_core::decoder::{DecodeParams, Decoder, Depth, SlotInput};
+    use mfsk_core::engine::frame::DecodeResult;
+
+    enum Lists {
+        NoBudget,
+        TheDecodes,
+        TheirOwn,
+    }
+
+    let prev_audio = slot(Some("K1ABC W9XYZ -10"), -10.0, 1);
+    let cur = slot(Some("K1ABC W9XYZ RR73"), -23.0, 2);
+    let params = || DecodeParams::for_band((100.0, 3000.0)).depth(Depth::Normal);
+    let prev: Vec<DecodeResult> = Decoder::<Ft8>::new(params())
+        .decode(&SlotInput::i16(&prev_audio))
+        .rows
+        .into_iter()
+        .map(|row| row.native)
+        .collect();
+
+    // One decode of `cur` with the list and a budget that says yes `lasts` times: what a7
+    // found, whether a budget ran out, how many times the decode's budget was asked and how
+    // many times the lists' own.
+    let decode = |lists: Lists, lasts: u32| {
+        let asked = AtomicU32::new(0);
+        let budget = || asked.fetch_add(1, Ordering::Relaxed) < lasts;
+        let own_asked = AtomicU32::new(0);
+        let own = || {
+            own_asked.fetch_add(1, Ordering::Relaxed);
+            true
+        };
+        let mut decoder = Decoder::<Ft8>::new(params());
+        decoder.extras_mut().a7_list = Some(prev.clone());
+        let input = SlotInput::i16(&cur).budget(&budget);
+        let input = match lists {
+            Lists::NoBudget => input,
+            Lists::TheDecodes => input.list_budget(&budget),
+            Lists::TheirOwn => input.list_budget(&own),
+        };
+        let r = decoder.decode(&input);
+        let listed: Vec<String> = r
+            .rows
+            .into_iter()
+            .filter(|row| row.native.pass == PASS_ID_A7)
+            .map(|row| row.decoded.text)
+            .collect();
+        (
+            listed,
+            r.budget.exhausted,
+            asked.load(Ordering::Relaxed),
+            own_asked.load(Ordering::Relaxed),
+        )
+    };
+    let want = vec!["K1ABC W9XYZ RR73".to_string()];
+
+    // No budget of their own: the candidates ask, the lists do not.
+    let (listed, ran_out, of_the_candidates, _) = decode(Lists::NoBudget, u32::MAX);
+    assert_eq!((listed, ran_out), (want.clone(), false));
+    // The decode's budget, and it lasts: the same decode, and the lists have asked too.
+    let (listed, ran_out, asked, _) = decode(Lists::TheDecodes, u32::MAX);
+    assert_eq!((listed, ran_out), (want.clone(), false));
+    assert!(
+        asked > of_the_candidates,
+        "{asked}, the candidates' {of_the_candidates}"
+    );
+    // The decode's budget, lasting as long as the candidates need: the list is stopped at
+    // its first message...
+    let (listed, ran_out, _, _) = decode(Lists::TheDecodes, of_the_candidates);
+    assert_eq!((listed, ran_out), (Vec::new(), true));
+    // ...and runs to the end with no budget of its own.
+    let (listed, ran_out, _, _) = decode(Lists::NoBudget, of_the_candidates);
+    assert_eq!((listed, ran_out), (want.clone(), false));
+    // A budget of their own: the candidates are stopped at once, and the list is read.
+    let (listed, ran_out, _, own_asked) = decode(Lists::TheirOwn, 0);
+    assert_eq!((listed, ran_out), (want, true));
+    assert!(own_asked > 0);
+}
+
 /// a8: MyCall, HisCall, HisGrid and the QSO frequency find a message the ladder
 /// cannot decode; without the QSO frequency a8 does not run (`ft8_a8d`).
 #[test]

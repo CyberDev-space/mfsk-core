@@ -1042,6 +1042,9 @@ fn ft8_decode(
             .contest(params.contest != super::Contest::None)
             .eme_delay(params.eme_delay)
             .grid_rr73(extras.grid_rr73);
+            if let Some(check) = slot.list_budget {
+                req = req.list_budget(check);
+            }
             if let Some(end) = extras.audio_end {
                 req = req.audio_end(end);
             }
