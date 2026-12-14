@@ -299,6 +299,16 @@ pub struct Ft8Extras {
     /// message in the a7 and a8 lists (`DecodeRequest::<Ft8>::grid_rr73`) and one more
     /// a-priori hypothesis where `iaptype` 6 runs ([`ApHint::grid_rr73`]). Off by default.
     pub grid_rr73: bool,
+    /// The list a7 looks in, given by the caller: this sequence's decodes of one cycle
+    /// earlier, in place of the decoder's own of period `n - 2`. `Some` runs a7 over it
+    /// whatever [`a7`](Self::a7) and the period say, in every decode it is set for, so a
+    /// period decoded twice has the list both times: `ft8_decode.f90:84-98` moves the
+    /// table of the cycle before (`msg0(:,jseq,0)`) once a period, and every later call of
+    /// the period reads it, where the decoder's own list is dropped by the first decode
+    /// that follows it. The caller also chooses what the list holds, such as what further
+    /// decodes of that period's audio found. `Some` of an empty list looks for nothing.
+    /// `None` (the default): the decoder's own, as [`a7`](Self::a7) says.
+    pub a7_list: Option<Vec<DecodeResult>>,
 }
 
 /// FT4's library options.
@@ -1035,9 +1045,14 @@ fn ft8_decode(
             };
             req = req.ap_hint(&ap);
             // a7 and a8 run at `nzhsym == 50` only, so only the last call
-            // reads the earlier periods.
-            if extras.a7 && last {
-                req = req.previous_cycle(previous);
+            // reads the earlier periods: the caller's list (`Ft8Extras::a7_list`) when
+            // there is one, else the decoder's own.
+            if last {
+                if let Some(list) = extras.a7_list.as_deref() {
+                    req = req.previous_cycle(list);
+                } else if extras.a7 {
+                    req = req.previous_cycle(previous);
+                }
             }
             match staged.borrow_mut().as_mut() {
                 Some((st, step)) => run_staged(req, extras.filter, st, *step),

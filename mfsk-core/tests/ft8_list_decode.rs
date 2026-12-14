@@ -133,6 +133,55 @@ fn a7_finds_the_pairs_next_message() {
     );
 }
 
+/// `Ft8Extras::a7_list`: a7 looks in the list the caller gives as it does in the decoder's
+/// own decodes of period n - 2, and a period decoded twice has the caller's list both times,
+/// where the decoder's own is gone after the first decode (`ft8_decode.f90:84-98` keeps the
+/// table of the cycle before for every call of the period).
+#[test]
+fn a7_looks_in_the_list_the_caller_gives() {
+    use mfsk_core::decoder::{DecodeParams, Decoder, Depth, SlotInput, SlotResult};
+    use mfsk_core::engine::frame::DecodeResult;
+
+    let prev_audio = slot(Some("K1ABC W9XYZ -10"), -10.0, 1);
+    let cur = slot(Some("K1ABC W9XYZ RR73"), -23.0, 2);
+    let params = || DecodeParams::for_band((100.0, 3000.0)).depth(Depth::Normal);
+    let listed = |r: SlotResult<DecodeResult>| -> Vec<String> {
+        r.rows
+            .into_iter()
+            .filter(|row| row.native.pass == PASS_ID_A7)
+            .map(|row| row.decoded.text)
+            .collect()
+    };
+    let want = vec!["K1ABC W9XYZ RR73".to_string()];
+
+    // The decoder's own list: period 0, then period 2 twice.
+    let mut own = Decoder::<Ft8>::new(params());
+    own.extras_mut().a7 = true;
+    let prev: Vec<DecodeResult> = own
+        .decode(&SlotInput::i16(&prev_audio).period(0))
+        .rows
+        .into_iter()
+        .map(|row| row.native)
+        .collect();
+    assert_eq!(listed(own.decode(&SlotInput::i16(&cur).period(2))), want);
+    assert!(
+        listed(own.decode(&SlotInput::i16(&cur).period(2))).is_empty(),
+        "the decoder's own list of period 0 outlived the first decode of period 2"
+    );
+
+    // The caller's list: the same row, each time it is asked for.
+    let mut given = Decoder::<Ft8>::new(params());
+    assert!(listed(given.decode(&SlotInput::i16(&cur))).is_empty());
+    given.extras_mut().a7_list = Some(prev);
+    for _ in 0..2 {
+        assert_eq!(listed(given.decode(&SlotInput::i16(&cur).period(2))), want);
+    }
+    // It is the caller's whatever the decoder remembers and whatever `a7` says.
+    given.extras_mut().a7 = true;
+    given.extras_mut().a7_list = Some(Vec::new());
+    assert!(listed(given.decode(&SlotInput::i16(&cur).period(4))).is_empty());
+}
+
 /// a8: MyCall, HisCall, HisGrid and the QSO frequency find a message the ladder
 /// cannot decode; without the QSO frequency a8 does not run (`ft8_a8d`).
 #[test]
