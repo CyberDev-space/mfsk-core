@@ -106,6 +106,26 @@ fn fine_sync_power_signed(
     tweak: Option<&[Complex<f32>; 32]>,
     np2: i32,
 ) -> f32 {
+    fine_sync_power_over(cd0, i, ref_table, tweak, np2, (i, i))
+}
+
+/// [`fine_sync_power_signed`] with the symbols that count chosen for a search, not for one
+/// position of it: a symbol counts when it lies inside the window at every position from
+/// `span.0` to `span.1`. `sync8d.f90` chooses them position by position, so where the edge of
+/// the window crosses a Costas symbol inside the +-10 samples of the search, the positions
+/// that still hold the symbol are summed over one symbol more than the rest, and the search
+/// compares unlike sums. A signal that fades up at the end of the period is then placed where
+/// its last symbol just fits: on a recording read to its end at sample 2871, a -2 dB signal at
+/// DT +2.21 s was put 35 ms early by that one symbol, which held twice the power of its other
+/// fourteen, and was not decoded. With `span = (i, i)` this is `sync8d.f90`'s sum.
+fn fine_sync_power_over(
+    cd0: &[Complex<f32>],
+    i: i32,
+    ref_table: &CostasRefTable,
+    tweak: Option<&[Complex<f32>; 32]>,
+    np2: i32,
+    span: (i32, i32),
+) -> f32 {
     use crate::ft8::params::COSTAS;
     const DS_SPB: i32 = 32;
     let icos7: [u8; 7] = [3, 1, 4, 0, 6, 5, 2];
@@ -116,8 +136,9 @@ fn fine_sync_power_signed(
         let mut block_power = 0.0_f32;
         // 7 Costas tones per block.
         for (k, &tone) in icos7.iter().enumerate() {
-            let start = i + block_off * DS_SPB + (k as i32) * DS_SPB;
-            if start < 0 || start + DS_SPB > np2 {
+            let at = block_off * DS_SPB + (k as i32) * DS_SPB;
+            let start = i + at;
+            if span.0 + at < 0 || span.1 + at + DS_SPB > np2 {
                 continue;
             }
             let ref_row = &ref_table[tone as usize];
@@ -148,6 +169,13 @@ pub const CD0_LEN: usize = 3200;
 
 /// `ft8b.f90` / `sync8d.f90` `NP2`: the bound the fine sync and the symbol spectra honour inside the 3200-sample `cd0`.
 pub const NP2_WSJTX: i32 = 2812;
+
+/// The bound in place of [`NP2_WSJTX`] for a period whose audio ends at sample `audio_end`
+/// (12 kHz, 60 to a baseband sample): the baseband samples that hold audio, never more than
+/// [`CD0_LEN`] (`DecodeRequest::<Ft8>::audio_end`).
+pub fn np2_of_audio(audio_end: usize) -> i32 {
+    (audio_end / 60).min(CD0_LEN) as i32
+}
 
 /// Downsampled sample rate (Hz).
 pub const DS_RATE: f32 = 200.0;
@@ -252,14 +280,43 @@ pub fn fine_refine_3stage_redownsample(
     refine_3stage(cd0, initial_dt_sec, Some(redownsample), true)
 }
 
+/// [`fine_refine_3stage`] over the first `np2` samples of `cd0` in place of all of them, each
+/// search comparing its positions over the same symbols (`fine_sync_power_over`): a7's
+/// search, for a caller that said where its audio ends (`DecodeRequest::<Ft8>::audio_end`).
+pub fn fine_refine_3stage_to(cd0: &[Complex<f32>], initial_dt_sec: f32, np2: i32) -> FineRefine {
+    refine_3stage_to(
+        cd0,
+        initial_dt_sec,
+        None::<fn(f32) -> Vec<Complex<f32>>>,
+        np2,
+        true,
+    )
+}
+
+/// [`fine_refine_3stage_redownsample`] for a caller that may have said where its audio ends
+/// (`DecodeRequest::<Ft8>::audio_end`). With `audio_end`, the baseband samples that hold audio
+/// ([`np2_of_audio`]), the search reads that many in place of [`NP2_WSJTX`], so that a Costas
+/// block reaching past 14.06 s counts as far as the audio goes, and each search compares its
+/// positions over the same symbols (`fine_sync_power_over`). With `None` it is
+/// [`fine_refine_3stage_redownsample`].
+pub fn fine_refine_3stage_redownsample_to(
+    cd0: &[Complex<f32>],
+    initial_dt_sec: f32,
+    audio_end: Option<i32>,
+    redownsample: impl FnOnce(f32) -> Vec<Complex<f32>>,
+) -> FineRefine {
+    match audio_end {
+        Some(np2) => refine_3stage_to(cd0, initial_dt_sec, Some(redownsample), np2, true),
+        None => refine_3stage_to(cd0, initial_dt_sec, Some(redownsample), NP2_WSJTX, false),
+    }
+}
+
 fn refine_3stage<F: FnOnce(f32) -> Vec<Complex<f32>>>(
     cd0: &[Complex<f32>],
     initial_dt_sec: f32,
     redownsample: Option<F>,
     np2_wsjtx: bool,
 ) -> FineRefine {
-    let _stage = crate::ft8::stage_timing::scope(crate::ft8::stage_timing::Stage::FineRefine);
-    debug_assert_eq!(cd0.len(), CD0_LEN);
     // `sync8d.f90`'s `NP2=2812`: a Costas block with a sample at index 2812 or later adds nothing
     // (`i1+31.le.NP2-1`), so a signal starting after about 0.9 s loses its last blocks' symbols
     // in `jt9`'s search. The 3200-sample `cd0` is the transform's length, not that bound. The
@@ -270,6 +327,22 @@ fn refine_3stage<F: FnOnce(f32) -> Vec<Complex<f32>>>(
     } else {
         cd0.len() as i32
     };
+    refine_3stage_to(cd0, initial_dt_sec, redownsample, np2, false)
+}
+
+/// The search of [`refine_3stage`] over the first `np2` samples of `cd0`. With `same_symbols`
+/// each of its two searches in time compares its positions over the symbols that lie inside
+/// the window at all of them (`fine_sync_power_over`); without, position by position, as
+/// `sync8d.f90`.
+fn refine_3stage_to<F: FnOnce(f32) -> Vec<Complex<f32>>>(
+    cd0: &[Complex<f32>],
+    initial_dt_sec: f32,
+    redownsample: Option<F>,
+    np2: i32,
+    same_symbols: bool,
+) -> FineRefine {
+    let _stage = crate::ft8::stage_timing::scope(crate::ft8::stage_timing::Stage::FineRefine);
+    debug_assert_eq!(cd0.len(), CD0_LEN);
 
     // Process-lifetime cached on std builds, built fresh per call on
     // no_std — see [`costas_ref_table`]'s doc comment.
@@ -284,7 +357,12 @@ fn refine_3stage<F: FnOnce(f32) -> Vec<Complex<f32>>>(
     let mut smax_a = f32::MIN;
     for delta in -10..=10_i32 {
         let i = i0 + delta;
-        let s = fine_sync_power_signed(cd0, i, ref_table, None, np2);
+        let span = if same_symbols {
+            (i0 - 10, i0 + 10)
+        } else {
+            (i, i)
+        };
+        let s = fine_sync_power_over(cd0, i, ref_table, None, np2, span);
         if s > smax_a {
             smax_a = s;
             ibest_a = i;
@@ -326,7 +404,12 @@ fn refine_3stage<F: FnOnce(f32) -> Vec<Complex<f32>>>(
     let mut smax_c = f32::MIN;
     for delta in -4..=4_i32 {
         let i = ibest_a + delta;
-        let s = fine_sync_power_signed(cd0_c, i, ref_table, tweak_c.as_ref(), np2);
+        let span = if same_symbols {
+            (ibest_a - 4, ibest_a + 4)
+        } else {
+            (i, i)
+        };
+        let s = fine_sync_power_over(cd0_c, i, ref_table, tweak_c.as_ref(), np2, span);
         if s > smax_c {
             smax_c = s;
             ibest_c = i;
@@ -597,6 +680,46 @@ mod tests {
             "expected dt ≈ 0.04, got {}",
             r.dt_sec,
         );
+    }
+
+    /// A signal that comes up at the end of the period, its first closing Costas symbol four
+    /// times the amplitude of the rest and cut by the end of the audio. Position by position
+    /// (`sync8d.f90`) the search is drawn to where that symbol still fits the window, 7 samples
+    /// early; over the same symbols at every position it finds the signal where it is.
+    #[test]
+    fn a_symbol_at_the_edge_of_the_window_does_not_draw_the_search() {
+        const DT: f32 = 2.21;
+        const NP2: i32 = 2871;
+        let tones = costas_only_tones();
+        let pcm = crate::engine::tx::synthesize::<crate::ft8::Ft8>(&tones, 12_000, 1500.0, 0.5);
+        let start = ((0.5 + DT) * 12_000.0).round() as usize;
+        let last = start + 72 * 1920..start + 73 * 1920;
+        let end = NP2 as usize * 60;
+        let mut slot = vec![0i16; 15 * 12_000];
+        for (i, &s) in pcm.iter().enumerate() {
+            let at = start + i;
+            if at < end {
+                let gain = if last.contains(&at) {
+                    24_000.0
+                } else {
+                    6_000.0
+                };
+                slot[at] = (s * gain) as i16;
+            }
+        }
+        let (cd0, _) = downsample(&slot, 1500.0, None);
+        let search = |same_symbols| {
+            let none = None::<fn(f32) -> Vec<Complex<f32>>>;
+            refine_3stage_to(&cd0, DT, none, NP2, same_symbols).dt_sec
+        };
+
+        let by_position = search(false);
+        assert!(
+            (by_position - (DT - 0.035)).abs() <= 0.006,
+            "position by position the search sits 7 samples early, got dt {by_position}"
+        );
+        let same = search(true);
+        assert!((same - DT).abs() <= 0.006, "expected dt {DT}, got {same}");
     }
 
     #[test]

@@ -920,6 +920,11 @@ pub struct DecodeRequest<'a, P: FrameDecodable, Pol: MessagePolicy = DefaultPoli
     /// sends. Set by `DecodeRequest::<Ft8>::grid_rr73`; off by default.
     #[cfg_attr(not(feature = "ft8"), allow(dead_code))]
     pub(crate) grid_rr73: bool,
+    /// FT8 only: where the period's audio ends (samples at 12 kHz), for the fine sync and
+    /// the symbol spectra to read the baseband up to it in place of `NP2`. Set by
+    /// `DecodeRequest::<Ft8>::audio_end`; `None` by default.
+    #[cfg_attr(not(feature = "ft8"), allow(dead_code))]
+    pub(crate) audio_end: Option<usize>,
     /// FT8 only: the caller's candidates (`Decoder::<Ft8>::decode_candidates`) in place of the coarse search's, in the single pass and in every round of a flat SIC. `None`: the search.
     #[cfg_attr(not(feature = "ft8"), allow(dead_code))]
     pub(crate) given_candidates: Option<&'a [crate::engine::sync::SyncCandidate]>,
@@ -976,6 +981,7 @@ impl<'a, P: FrameDecodable> DecodeRequest<'a, P, DefaultPolicy> {
             wsjtx_contest: false,
             eme_delay: false,
             grid_rr73: false,
+            audio_end: None,
             given_candidates: None,
             on_result: None,
             budget: None,
@@ -1297,6 +1303,7 @@ impl<'a, P: SupportsMessageFilter, Pol: MessagePolicy> DecodeRequest<'a, P, Pol>
             wsjtx_contest: self.wsjtx_contest,
             eme_delay: self.eme_delay,
             grid_rr73: self.grid_rr73,
+            audio_end: self.audio_end,
             given_candidates: self.given_candidates,
             on_result: self.on_result,
             budget: self.budget,

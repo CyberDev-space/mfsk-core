@@ -291,6 +291,15 @@ pub struct Ft8Extras {
     pub filter: MessageFilter,
     /// Roofing-filter mode; needs `rx_freq_hz`.
     pub sniper: Option<Sniper>,
+    /// Where the audio of the period ends, in samples at 12 kHz (what follows it in the
+    /// slice is padding), for the last symbols of a late signal to be read as far as the
+    /// audio goes: the fine sync and the symbol spectra read the baseband up to there in
+    /// place of the 14.06 s that `ft8b.f90` and `sync8d.f90` read of it (`NP2=2812`), which
+    /// leaves a signal later than +0.92 s without the end of its closing Costas array. A
+    /// symbol that reaches past the end counts for nothing, as one past `NP2` does there
+    /// (`DecodeRequest::<Ft8>::audio_end`). `None` (the default): `NP2`, as WSJT-X. Not
+    /// for the sniper.
+    pub audio_end: Option<usize>,
     /// WSJT-X's a7 list decoder (`ft8_a7.f90`), fed by the decoder's own
     /// decodes of period `n - 2`.
     pub a7: bool,
@@ -1033,6 +1042,9 @@ fn ft8_decode(
             .contest(params.contest != super::Contest::None)
             .eme_delay(params.eme_delay)
             .grid_rr73(extras.grid_rr73);
+            if let Some(end) = extras.audio_end {
+                req = req.audio_end(end);
+            }
             req.wsjtx_low_depth = s.low_depth;
             req.given_candidates = given.map(|g| g.0);
             if let Some(g) = given {

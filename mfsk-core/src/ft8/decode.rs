@@ -243,14 +243,18 @@ fn triage_candidate<S: crate::engine::source::AudioSample>(
     // WM3PEN / XE2X at f > 2 kHz).
     // Stage 3 on the baseband taken again at the refined frequency, as `ft8b.f90` does
     // (`ft8_downsample(dd0,.false.,f1,cd0)` after the peak-up; #780).
-    let refine_result =
-        crate::ft8::refine_fine::fine_refine_3stage_redownsample(&cd0, cand.dt_sec, |delf| {
+    let refine_result = crate::ft8::refine_fine::fine_refine_3stage_redownsample_to(
+        &cd0,
+        cand.dt_sec,
+        pass.audio_end,
+        |delf| {
             crate::engine::dsp::downsample::downsample_cached(
                 fft_cache,
                 cand.freq_hz + delf,
                 &crate::ft8::downsample::FT8_CFG,
             )
-        });
+        },
+    );
     let refined = SyncCandidate {
         freq_hz: cand.freq_hz + refine_result.delf_hz,
         dt_sec: refine_result.dt_sec,
@@ -303,13 +307,14 @@ fn triage_candidate<S: crate::engine::source::AudioSample>(
     // costing nearly as much in aggregate as the entire BP+OSD
     // staircase combined, almost all of it wasted on candidates whose
     // `DataOnly` symbols are never looked at (issue #182 follow-up).
-    crate::ft8::decode_block::fill_symbol_spectra(
+    crate::ft8::decode_block::fill_symbol_spectra_to(
         &mut cs_raw,
         audio,
         refined.freq_hz,
         refined.dt_sec,
         crate::ft8::decode_block::SymMask::SyncOnly,
         Some(fft_cache),
+        pass.np2(),
     );
     let nsync = sync_quality(&cs_raw);
     if nsync <= pass.nsync_floor() {
@@ -571,13 +576,14 @@ fn run_candidate_ladder<Pol: MessagePolicy, S: crate::engine::source::AudioSampl
         nsync,
         mut cs,
     } = triage;
-    crate::ft8::decode_block::fill_symbol_spectra(
+    crate::ft8::decode_block::fill_symbol_spectra_to(
         &mut cs,
         audio,
         refined.freq_hz,
         refined.dt_sec,
         crate::ft8::decode_block::SymMask::DataOnly,
         Some(fft_cache),
+        pass.np2(),
     );
     let cs_raw = cs;
 
@@ -1837,6 +1843,7 @@ fn list_decode_tail<Pol: MessagePolicy>(
         a8: a8_inputs(req),
         known: req.known,
         grid_rr73: req.grid_rr73,
+        np2: req.audio_end.map(crate::ft8::refine_fine::np2_of_audio),
     };
     let new = crate::ft8::list_decode::run(&input, results, |r| {
         if let Some(cb) = req.on_result {
@@ -1874,6 +1881,27 @@ impl<'a, Pol: MessagePolicy> DecodeRequest<'a, Ft8, Pol> {
     /// [`ApHint::grid_rr73`](crate::msg::ap::ApHint::grid_rr73).
     pub fn grid_rr73(mut self, on: bool) -> Self {
         self.grid_rr73 = on;
+        self
+    }
+
+    /// Where the audio of the period ends, in samples at 12 kHz: what follows it in the
+    /// slice is padding. The last symbols of a late signal are then read as far as the
+    /// audio goes. `ft8b.f90` and `sync8d.f90` read `NP2=2812` samples of the 200 Hz
+    /// baseband, 14.06 s, where WSJT-X's own audio is sure to have got to when it decodes
+    /// (49 half-symbols, 14.11 s), and a symbol that reaches past it counts for nothing: a
+    /// signal that starts later than +0.92 s is decoded without the end of its closing
+    /// Costas array, and one later than +2.04 s without its last message symbols as well,
+    /// whatever the period holds after 14.06 s. With this set, the fine sync and the symbol
+    /// spectra of a candidate, and a7's, read `samples / 60` baseband samples instead
+    /// (`refine_fine::np2_of_audio`), by the same rule: a symbol that reaches past the end
+    /// of the audio counts for nothing. And each search of the fine sync then compares its
+    /// positions over the same symbols, those that lie inside the audio at all of them,
+    /// where `sync8d.f90` chooses them position by position and sums one symbol more where
+    /// the last one still fits (`refine_fine::fine_sync_power_over`): with more of the
+    /// period read, that put strong late signals tens of milliseconds early and lost them.
+    /// Not set by default: `NP2` and the position-by-position sum, as WSJT-X.
+    pub fn audio_end(mut self, samples: usize) -> Self {
+        self.audio_end = Some(samples);
         self
     }
 }
@@ -2132,6 +2160,7 @@ fn base_pass_of<Pol: MessagePolicy>(req: &DecodeRequest<'_, Ft8, Pol>) -> PassCt
         .with_bp(StaircaseBp::FAITHFUL)
         .low_depth(req.wsjtx_low_depth)
         .contest(req.wsjtx_contest)
+        .read_to(req.audio_end.map(crate::ft8::refine_fine::np2_of_audio))
 }
 
 /// WSJT-X's EME-delay display shift (`ft8_decode.f90:234`,

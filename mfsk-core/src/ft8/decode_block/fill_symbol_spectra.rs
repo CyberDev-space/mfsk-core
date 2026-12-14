@@ -255,6 +255,55 @@ fn fill_symbol_spectra_via_cd0<S: AudioSample>(
     mask: SymMask,
     fft_cache: Option<&[Complex<f32>]>,
 ) {
+    let np2 = crate::ft8::refine_fine::NP2_WSJTX;
+    fill_symbol_spectra_via_cd0_to(out, audio, freq_hz, dt_sec, mask, fft_cache, np2);
+}
+
+/// [`fill_symbol_spectra`] reading the first `np2` samples of the 3200-sample baseband in
+/// place of `ft8b.f90`'s `NP2` ([`NP2_WSJTX`](crate::ft8::refine_fine::NP2_WSJTX)): a symbol
+/// past 14.06 s is read as far as the caller's audio goes
+/// ([`np2_of_audio`](crate::ft8::refine_fine::np2_of_audio), `DecodeRequest::<Ft8>::audio_end`).
+#[cfg(feature = "fft-rustfft")]
+pub(crate) fn fill_symbol_spectra_to<S: AudioSample>(
+    out: &mut [[Cmplx<f32>; 8]; 79],
+    audio: &[S],
+    freq_hz: f32,
+    dt_sec: f32,
+    mask: SymMask,
+    fft_cache: Option<&[Complex<f32>]>,
+    np2: i32,
+) {
+    let _stage = crate::ft8::stage_timing::scope(crate::ft8::stage_timing::Stage::SymbolSpectra);
+    fill_symbol_spectra_via_cd0_to(out, audio, freq_hz, dt_sec, mask, fft_cache, np2);
+}
+
+/// Without `fft-rustfft` the symbols are read from the 12 kHz audio, which has no such
+/// bound: `np2` changes nothing.
+#[cfg(not(feature = "fft-rustfft"))]
+pub(crate) fn fill_symbol_spectra_to<S: AudioSample>(
+    out: &mut [[Cmplx<f32>; 8]; 79],
+    audio: &[S],
+    freq_hz: f32,
+    dt_sec: f32,
+    mask: SymMask,
+    fft_cache: Option<&[Complex<f32>]>,
+    np2: i32,
+) {
+    let _ = np2;
+    fill_symbol_spectra(out, audio, freq_hz, dt_sec, mask, fft_cache);
+}
+
+/// [`fill_symbol_spectra_via_cd0`] over the first `np2` samples of `cd0`.
+#[cfg(feature = "fft-rustfft")]
+fn fill_symbol_spectra_via_cd0_to<S: AudioSample>(
+    out: &mut [[Cmplx<f32>; 8]; 79],
+    audio: &[S],
+    freq_hz: f32,
+    dt_sec: f32,
+    mask: SymMask,
+    fft_cache: Option<&[Complex<f32>]>,
+    np2: i32,
+) {
     let _stage = crate::ft8::stage_timing::scope(crate::ft8::stage_timing::Stage::SymbolSpectra);
     use rustfft::FftPlanner;
     extern crate alloc;
@@ -305,8 +354,8 @@ fn fill_symbol_spectra_via_cd0<S: AudioSample>(
 
     // `ft8b.f90`'s `NP2=2812`, not the 3200 samples of `cd0`: a symbol whose window reaches index
     // 2812 is zero (`i1+31.le.NP2-1`), so the last symbols of a signal that starts after about
-    // 0.9 s are not read, as in `jt9` (#780).
-    let np2 = crate::ft8::refine_fine::NP2_WSJTX;
+    // 0.9 s are not read, as in `jt9` (#780). `np2` is that bound unless the caller asked
+    // for more of the baseband ([`fill_symbol_spectra_to`]).
     for sym in 0..NN {
         if !sym_in_mask(sym, mask) {
             continue;
@@ -838,5 +887,87 @@ mod tests_hann {
                 );
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "fft-rustfft"))]
+mod tests_np2 {
+    use super::*;
+    use crate::ft8::refine_fine::{CD0_LEN, NP2_WSJTX};
+
+    /// A steady tone through the whole period, read as a frame at DT +2.0 s (sample 500 of the baseband). The symbols whose
+    /// 32 samples end by sample 2811 (up to symbol 71: `500 + 71 * 32 + 31 = 2803`) are the same whatever the bound, to the
+    /// bit; the later ones are zero at `NP2` and hold the tone as far as a longer bound goes, and no further: with 2836
+    /// samples symbol 72 (it ends at 2835) is read and symbol 73 is not. Fails if `fill_symbol_spectra_to` reads another
+    /// bound than the one it is given, or `fill_symbol_spectra` another than `NP2`.
+    #[test]
+    fn symbols_past_np2_are_read_as_far_as_the_bound_given() {
+        let (freq_hz, dt) = (1000.0f32, 2.0f32);
+        let tone = freq_hz as f64 + 2.0 * 6.25;
+        let slot: Vec<i16> = (0..180_000)
+            .map(|n| (3000.0 * (core::f64::consts::TAU * tone * n as f64 / 12_000.0).cos()) as i16)
+            .collect();
+        let fill = |np2: Option<i32>| {
+            let mut cs = [[Cmplx::<f32>::default(); 8]; 79];
+            for mask in [SymMask::SyncOnly, SymMask::DataOnly] {
+                match np2 {
+                    None => fill_symbol_spectra(&mut cs, &slot, freq_hz, dt, mask, None),
+                    Some(n) => fill_symbol_spectra_to(&mut cs, &slot, freq_hz, dt, mask, None, n),
+                }
+            }
+            cs
+        };
+        let bits = |row: &[Cmplx<f32>; 8]| row.map(|c| (c.re.to_bits(), c.im.to_bits()));
+        let power =
+            |row: &[Cmplx<f32>; 8]| row.iter().map(|c| c.re * c.re + c.im * c.im).sum::<f32>();
+        let (plain, bound, whole) = (
+            fill(None),
+            fill(Some(NP2_WSJTX)),
+            fill(Some(CD0_LEN as i32)),
+        );
+        for sym in 0..79 {
+            assert_eq!(
+                bits(&plain[sym]),
+                bits(&bound[sym]),
+                "symbol {sym}: `NP2` named is not the default"
+            );
+            if sym <= 71 {
+                assert!(
+                    power(&plain[sym]) > 0.0,
+                    "symbol {sym} is inside `NP2` and empty"
+                );
+                assert_eq!(
+                    bits(&plain[sym]),
+                    bits(&whole[sym]),
+                    "symbol {sym} is inside `NP2` and differs"
+                );
+            } else {
+                assert_eq!(
+                    power(&plain[sym]),
+                    0.0,
+                    "symbol {sym} reaches past `NP2` and was read"
+                );
+            }
+        }
+        // Symbols 72 to 77 lie in the 15 s of audio (the last ends at sample `500 + 77 * 32 + 31 = 2995` of 3000).
+        for sym in 72..=77 {
+            let (at_tone, rest) = (whole[sym][2], power(&whole[sym]));
+            let p = at_tone.re * at_tone.re + at_tone.im * at_tone.im;
+            assert!(
+                p > 0.9 * rest && p > 0.5 * power(&plain[40]),
+                "symbol {sym}: {p} of {rest} at the tone"
+            );
+        }
+        let one_more = fill(Some(2836));
+        assert_eq!(
+            bits(&one_more[72]),
+            bits(&whole[72]),
+            "symbol 72 ends at the bound and was not read"
+        );
+        assert_eq!(
+            power(&one_more[73]),
+            0.0,
+            "symbol 73 reaches past the bound and was read"
+        );
     }
 }

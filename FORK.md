@@ -41,3 +41,37 @@ one after it, has the list once.
 | Switch | What it adds |
 |---|---|
 | `decoder::Ft8Extras::a7_list` | `Some(list)`: a7 looks in the caller's list, in every decode it is set for, whatever `a7` and the period say. The caller also chooses what the list holds, such as what further decodes of that period's audio found |
+
+### The last symbols of a late signal (`audio_end`)
+
+`ft8b.f90` and `sync8d.f90` read `NP2=2812` samples of the 200 Hz baseband, 14.06 s of the
+period: a symbol that reaches past it counts for nothing. That is where WSJT-X's own audio
+is sure to have got to when it decodes (49 half-symbols, 14.11 s). A signal that starts
+later than +0.92 s is decoded without the end of its closing Costas array, and one later
+than +2.04 s without its last message symbols as well, whatever the period holds after
+14.06 s: a recording holds 15 s, and a period decoded at 14.4 s holds that much. The original
+took the bound in 0.18.0 (#780), to decode as `jt9` does; before that it read the buffer's
+3200 samples, padding included.
+
+A caller that says where its audio ends has the baseband read up to there by the same rule:
+a symbol that reaches past the end of the audio counts for nothing. The rule matters as much
+as the length. On a recording that ends at 14.36 s, a signal at DT +1.48 s and -16 dB under
+others was decoded with the bound at 2812, 2860 and 2880 samples, and lost at 2892 and
+beyond, where a symbol that lies half in the padding is read: it moves the fine sync.
+
+Past `NP2` one more thing shows. `sync8d.f90` decides position by position which Costas
+symbols lie inside the window, so where the edge of the window crosses a symbol within the
++-10 samples of the search, the positions that still hold the symbol are summed over one
+symbol more than the others, and the search compares unlike sums. At `NP2` WSJT-X has this
+too, for a signal whose closing symbols end near 14.06 s. On the same kind of recording,
+read to its end at sample 2871, a -2 dB signal at DT +2.21 s had come up at the end of the
+period: its first closing Costas symbol held twice the power of its other fourteen and fits
+the window 7 samples early and no later. The search put the signal there, 35 ms off, and it
+was not decoded. So with `audio_end` each search of the fine sync compares its positions over
+the same symbols, those that lie inside the audio at all of them
+(`refine_fine::fine_sync_power_over`).
+
+| Switch | What it adds |
+|---|---|
+| `DecodeRequest::<Ft8>::audio_end` | the fine sync and the symbol spectra of a candidate, and those of a7, read `samples / 60` baseband samples in place of `NP2` (a7's fine sync: in place of the whole buffer), and each search of the fine sync sums the same symbols at all of its positions |
+| `decoder::Ft8Extras::audio_end` | the decoder's switch for it |

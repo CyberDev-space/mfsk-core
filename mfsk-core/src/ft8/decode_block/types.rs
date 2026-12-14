@@ -387,6 +387,11 @@ pub(in crate::ft8) struct PassCtx {
     /// drop `/R` and `TU; ` messages (see [`Self::FIRST`]'s neighbours in
     /// `process_candidates::wsjtx_quirky`). Off by default, as `ncontest=0`.
     pub contest: bool,
+    /// The baseband samples that hold audio, when the caller said where its audio ends
+    /// (`DecodeRequest::<Ft8>::audio_end`): the fine sync and the symbol spectra read that
+    /// many ([`Self::np2`]), and the fine sync compares its positions over the same symbols.
+    /// `None` everywhere else: `NP2`, position by position, as `ft8b.f90` and `sync8d.f90`.
+    pub audio_end: Option<i32>,
     /// Whether the AP passes may run. `ft8_decode.f90` sets `npasses=5`
     /// (blind passes only) while `nzhsym < 50`, i.e. in the early
     /// checkpoint; the final one and everything without a checkpoint
@@ -470,6 +475,7 @@ impl PassCtx {
         imetric: 1,
         low_depth: false,
         contest: false,
+        audio_end: None,
         ap: true,
         skip_d: false,
         osd_seeds: OsdSeeds::Faithful,
@@ -560,6 +566,20 @@ impl PassCtx {
         PassCtx {
             low_depth: low,
             ..self
+        }
+    }
+
+    /// This context with the end of the caller's audio ([`audio_end`](Self::audio_end)).
+    pub(in crate::ft8) const fn read_to(self, audio_end: Option<i32>) -> PassCtx {
+        PassCtx { audio_end, ..self }
+    }
+
+    /// How many samples of the 3200-sample baseband the symbol spectra read: `NP2=2812` of
+    /// `ft8b.f90` (14.06 s of the period), or as far as the caller's audio goes.
+    pub(in crate::ft8) const fn np2(self) -> i32 {
+        match self.audio_end {
+            Some(np2) => np2,
+            None => crate::ft8::refine_fine::NP2_WSJTX,
         }
     }
 

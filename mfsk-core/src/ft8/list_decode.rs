@@ -56,7 +56,7 @@ use crate::engine::frame::{DecodeMethod, DecodeResult};
 use crate::engine::scalar::Cmplx;
 use crate::fec::ldpc::{append_crc14, ldpc_encode};
 use crate::ft8::Ft8;
-use crate::ft8::decode_block::{SymMask, fill_symbol_spectra};
+use crate::ft8::decode_block::{SymMask, fill_symbol_spectra_to};
 use crate::msg::wsjt77::{
     Pack77Options, has_rp_suffix, is_standard_callsign, pack77, pack77_message, pack77_type4,
     unpack77,
@@ -464,13 +464,25 @@ fn a7_decode(
         freq_hz,
         &crate::ft8::downsample::FT8_CFG,
     );
-    let refine = crate::ft8::refine_fine::fine_refine_3stage(&cd0, dt_sec);
+    // The search reads the whole baseband and the symbols end at `NP2`, unless the caller
+    // said where its audio ends: then both stop there.
+    let (refine, np2) = match input.np2 {
+        Some(np2) => (
+            crate::ft8::refine_fine::fine_refine_3stage_to(&cd0, dt_sec, np2),
+            np2,
+        ),
+        None => (
+            crate::ft8::refine_fine::fine_refine_3stage(&cd0, dt_sec),
+            crate::ft8::refine_fine::NP2_WSJTX,
+        ),
+    };
     let freq = freq_hz + refine.delf_hz;
     let dt = refine.dt_sec;
 
     let mut cs = [[Cmplx::<f32>::default(); 8]; 79];
-    fill_symbol_spectra(&mut cs, audio, freq, dt, SymMask::SyncOnly, Some(fft_cache));
-    fill_symbol_spectra(&mut cs, audio, freq, dt, SymMask::DataOnly, Some(fft_cache));
+    let cache = Some(fft_cache);
+    fill_symbol_spectra_to(&mut cs, audio, freq, dt, SymMask::SyncOnly, cache, np2);
+    fill_symbol_spectra_to(&mut cs, audio, freq, dt, SymMask::DataOnly, cache, np2);
     // `ft8_a7d` builds bmeta..bmetd from `abs(cs)` (imetric 1) and scales by 2.83.
     let llr = crate::ft8::llr::compute_llr_metric::<f32>(&cs, false);
     let variants: [&[f32; 174]; 4] = [&llr.llra, &llr.llrb, &llr.llrc, &llr.llrd];
@@ -811,6 +823,9 @@ pub(crate) struct ListDecodeInput<'a> {
     /// Both lists also hold `call_1 call_2 RR73` with RR73 as the grid square, as WSJT-X
     /// up to 3.2 sends it (`DecodeRequest::<Ft8>::grid_rr73`).
     pub grid_rr73: bool,
+    /// The baseband samples that hold audio, when the caller said where its audio ends
+    /// (`DecodeRequest::<Ft8>::audio_end`): a7 searches and reads up to there.
+    pub np2: Option<i32>,
 }
 
 fn result_of(
