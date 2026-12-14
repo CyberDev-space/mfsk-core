@@ -2740,7 +2740,10 @@ pub(in crate::ft8) fn process_one_candidate_inner<Pol: MessagePolicy>(
             if let Some(ref c1) = ap.call1
                 && ap.allow.allows(5)
             {
-                ap_passes.push((ApHint::new().with_call1(c1), 5));
+                // The hint's hypothesis like the rest: under its bound ([`ApHint::max_errors`]).
+                let mut mine = ApHint::new().with_call1(c1);
+                mine.max_errors = ap.max_errors;
+                ap_passes.push((mine, 5));
             }
         }
         // Pass 12: blind-CQ (WSJT-X iaptype 1) — tried regardless of
@@ -2778,7 +2781,15 @@ pub(in crate::ft8) fn process_one_candidate_inner<Pol: MessagePolicy>(
             if !crate::engine::pipeline::ap_hypothesis_allowed(locked_bits, qso) {
                 continue;
             }
-            let max_errors: u32 = strictness.ap_max_errors(locked_bits);
+            // [`ApHint::max_errors`] tightens the bound for the hint's own hypotheses (each
+            // carries the hint's value; the blind CQ of pass 12 carries none). It is applied
+            // here, in `validate`, so that a find over it leaves the variants and hypotheses
+            // that follow still to be tried. `validate` refuses from `max_errors` up.
+            let max_errors: u32 = strictness.ap_max_errors(locked_bits).min(
+                ap_cfg
+                    .max_errors
+                    .map_or(u32::MAX, |most| most.saturating_add(1)),
+            );
 
             for &base_llr in &llr_variants {
                 // `ft8b.f90`: `apmag=maxval(abs(llrz))*1.1` with `llrz` the

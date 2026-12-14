@@ -106,6 +106,18 @@ pub struct ApHint {
     /// `fst4_decode.f90:79`; in `ft4_decode.f90:163-166` a packed `MyCall HisCall RR73`),
     /// and what the stations that run that code send. Default: off.
     pub grid_rr73: bool,
+    /// The most hard errors a decode found under one of this hint's hypotheses may carry.
+    /// One with more is refused where it is found, and the search goes on: the next LLR
+    /// variant, then the next hypothesis, as `ft8b.f90`'s loop goes on after a find that
+    /// fails a check (`cycle`, `ft8b.f90:447`). A caller that applies such a bound to the
+    /// decodes it gets back has only what came first: its refusal costs the message that a
+    /// later variant or hypothesis would have found within the bound
+    /// (`tests/ft8_ap_max_errors.rs`). `None` (the default) is the decoder's own bound alone
+    /// ([`DecodeStrictness::ap_max_errors`](crate::engine::frame::DecodeStrictness::ap_max_errors)),
+    /// and a value can only tighten it. The blind `CQ` hypothesis (pass 12) is not the
+    /// hint's and keeps the decoder's bound. FT8's ladder only: the generic pipeline (FT4,
+    /// FST4) and the cells flow do not read it.
+    pub max_errors: Option<u32>,
 }
 
 impl ApHint {
@@ -143,6 +155,11 @@ impl ApHint {
     }
     pub fn with_his_grid(mut self, grid: &str) -> Self {
         self.his_grid = Some(grid.to_string());
+        self
+    }
+    /// Set [`max_errors`](Self::max_errors).
+    pub fn with_max_errors(mut self, most: u32) -> Self {
+        self.max_errors = Some(most);
         self
     }
 
