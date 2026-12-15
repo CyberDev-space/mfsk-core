@@ -2744,9 +2744,9 @@ pub(in crate::ft8) fn process_one_candidate_inner<Pol: MessagePolicy>(
             if let Some(ref c1) = ap.call1
                 && ap.allow.allows(5)
             {
-                // The hint's hypothesis like the rest: under its bound ([`ApHint::max_errors`]).
+                // The hint's hypothesis like the rest: with its [`ApHint::look_past`].
                 let mut mine = ApHint::new().with_call1(c1);
-                mine.max_errors = ap.max_errors;
+                mine.look_past = ap.look_past;
                 ap_passes.push((mine, 5));
             }
         }
@@ -2763,6 +2763,11 @@ pub(in crate::ft8) fn process_one_candidate_inner<Pol: MessagePolicy>(
             crate::fec::ldpc::params::Ldpc174_91Params,
             f32,
         >::new();
+
+        // The first find the caller asked the search to look past ([`ApHint::look_past`]),
+        // with its `qual`: the candidate's decode if the passes that follow find none the
+        // caller would rather have.
+        let mut set_aside: Option<(crate::fec::ldpc::bp::BpResult, u8, f32)> = None;
 
         'ap_outer: for (ap_cfg, pass_id) in &ap_passes {
             // `ApHint::build_bits` (canonical, `crate::msg::ap`) returns
@@ -2785,15 +2790,13 @@ pub(in crate::ft8) fn process_one_candidate_inner<Pol: MessagePolicy>(
             if !crate::engine::pipeline::ap_hypothesis_allowed(locked_bits, qso) {
                 continue;
             }
-            // [`ApHint::max_errors`] tightens the bound for the hint's own hypotheses (each
-            // carries the hint's value; the blind CQ of pass 12 carries none). It is applied
-            // here, in `validate`, so that a find over it leaves the variants and hypotheses
-            // that follow still to be tried. `validate` refuses from `max_errors` up.
-            let max_errors: u32 = strictness.ap_max_errors(locked_bits).min(
-                ap_cfg
-                    .max_errors
-                    .map_or(u32::MAX, |most| most.saturating_add(1)),
-            );
+            // `validate` refuses from `max_errors` up.
+            let max_errors: u32 = strictness.ap_max_errors(locked_bits);
+            // [`ApHint::look_past`], for the hint's own hypotheses (each carries the hint's
+            // value; the blind CQ of pass 12 carries none): a find `validate` accepts with
+            // more hard errors than this is set aside, and the variants and hypotheses that
+            // follow are tried as after a find that failed a check.
+            let look_past: u32 = ap_cfg.look_past.unwrap_or(u32::MAX);
 
             for &base_llr in &llr_variants {
                 // `ft8b.f90`: `apmag=maxval(abs(llrz))*1.1` with `llrz` the
@@ -2846,13 +2849,14 @@ pub(in crate::ft8) fn process_one_candidate_inner<Pol: MessagePolicy>(
                     Some(check_crc14),
                 ) && validate(bp.message77, bp.hard_errors)
                 {
-                    ap_quality = Some(crate::engine::frame::wsjtx_qual(
-                        bp.hard_errors,
-                        &llr_ap,
-                        &bp.codeword,
-                    ));
-                    accepted = Some((bp, *pass_id));
-                    break 'ap_outer;
+                    let qual =
+                        crate::engine::frame::wsjtx_qual(bp.hard_errors, &llr_ap, &bp.codeword);
+                    if bp.hard_errors <= look_past {
+                        ap_quality = Some(qual);
+                        accepted = Some((bp, *pass_id));
+                        break 'ap_outer;
+                    }
+                    set_aside.get_or_insert((bp, *pass_id, qual));
                 }
                 // AP + OSD fallback (`depth.osd` only), as `ft8b.f90` runs it: the
                 // same `decode174_91` call as the blind passes, with `apmask`. OSD
@@ -2878,33 +2882,45 @@ pub(in crate::ft8) fn process_one_candidate_inner<Pol: MessagePolicy>(
                         if let Some(osd) = osd174_91(&z, NDEEP2_174_91, Some(&ap_mask))
                             && validate(osd.message77, osd.hard_errors)
                         {
-                            found = Some(osd);
-                            break;
+                            // Reuse `osd.codeword` — `OsdResult` already
+                            // carries the decoded bits.
+                            let bp = crate::fec::ldpc::bp::BpResult {
+                                message77: osd.message77,
+                                info: osd.info,
+                                codeword: osd.codeword,
+                                hard_errors: osd.hard_errors,
+                                iterations: 0,
+                            };
+                            // The OSD's own count of hard errors, against the BP sum it
+                            // worked on, and `dmin` against the LLRs the pass started from,
+                            // as `decode174_91.f90:139-144` leaves them.
+                            let qual = crate::engine::frame::wsjtx_qual(
+                                bp.hard_errors,
+                                &llr_ap,
+                                &bp.codeword,
+                            );
+                            if bp.hard_errors <= look_past {
+                                found = Some((bp, qual));
+                                break;
+                            }
+                            set_aside.get_or_insert((bp, *pass_id, qual));
                         }
                     }
-                    if let Some(osd) = found {
-                        // Reuse `osd.codeword` — `OsdResult` already
-                        // carries the decoded bits.
-                        let bp = crate::fec::ldpc::bp::BpResult {
-                            message77: osd.message77,
-                            info: osd.info,
-                            codeword: osd.codeword,
-                            hard_errors: osd.hard_errors,
-                            iterations: 0,
-                        };
-                        // The OSD's own count of hard errors, against the BP sum it worked
-                        // on, and `dmin` against the LLRs the pass started from, as
-                        // `decode174_91.f90:139-144` leaves them.
-                        ap_quality = Some(crate::engine::frame::wsjtx_qual(
-                            bp.hard_errors,
-                            &llr_ap,
-                            &bp.codeword,
-                        ));
+                    if let Some((bp, qual)) = found {
+                        ap_quality = Some(qual);
                         accepted = Some((bp, *pass_id));
                         break 'ap_outer;
                     }
                 }
             }
+        }
+        // Nothing the caller would rather have: the find set aside stands, as it would have
+        // with nothing asked.
+        if accepted.is_none()
+            && let Some((bp, pass_id, qual)) = set_aside
+        {
+            ap_quality = Some(qual);
+            accepted = Some((bp, pass_id));
         }
     }
 

@@ -76,7 +76,7 @@ the same symbols, those that lie inside the audio at all of them
 | `DecodeRequest::<Ft8>::audio_end` | the fine sync and the symbol spectra of a candidate, and those of a7, read `samples / 60` baseband samples in place of `NP2` (a7's fine sync: in place of the whole buffer), and each search of the fine sync sums the same symbols at all of its positions |
 | `decoder::Ft8Extras::audio_end` | the decoder's switch for it |
 
-### A caller's bound on what a hypothesis finds (`max_errors`)
+### Looking past a find the caller will not keep (`look_past`)
 
 `ft8b.f90:286-459` tries its passes in a loop, and a find that fails one of its checks, the
 bound on the hard errors among them (`nharderrors.gt.36`, `:447`), is left with `cycle`: the
@@ -84,14 +84,39 @@ next pass is tried. A caller with a stricter bound of its own, applied to the de
 back, has no such loop. The search for the candidate ended at the find the caller refuses, and
 what the next LLR set or the next hypothesis would have found within the bound is lost.
 
-Measured in `tests/ft8_ap_max_errors.rs` on sixty synthetic slots, `W9XYZ K1ABC RR73` at -22
-to -24 dB with both callsigns known: the message is found in 36. A bound of 24 applied to the
-results keeps 29 of them. The same bound applied in the loop keeps all 36: the seven come from
-the same hypothesis on a later LLR set, with 14 to 24 hard errors in place of 26 to 31.
+With `look_past` the caller says its number with the hint. A find of the hint's hypotheses
+with more hard errors is set aside, and the loop goes on as after a find that failed a check;
+the first find within the number is the candidate's decode. When there is none, the find set
+aside is: the candidate has the decode it has with nothing asked, the caller refuses it as it
+did before, and the decoder subtracts it as it did before.
+
+That last part was first done otherwise: a find over the number was refused outright
+(`max_errors`, the commit before this one). A find refused is not a decode. It is not
+subtracted, and it does not count for the passes that follow, where `ft8_decode.f90` makes
+its third pass only when the second found something new. Off the air that costs more than
+the search gains. Measured on 477 decodes of periods of 15, 20, 40 and 80 m, each told a QSO
+whose reply a decode told nothing finds only in a later, slower pass over the period, and
+against the bound applied by the caller to what it gets back:
+
+| | Messages more | Messages lost |
+|---|---|---|
+| the find over the bound refused (`max_errors`) | 23, of them 21 replies | 14: three replies and eleven signals beside a reply |
+| the find over the bound set aside (`look_past`) | 21, of them 19 replies | none |
+
+A reply found with 25 to 35 hard errors is, more often than not, the signal that is there:
+its subtraction uncovers what lies under it, and three times the reply itself came out only
+so, picked at the QSO frequency (a8) once a neighbour was gone. The two replies more of the
+refusal are found in a later pass, where the find set aside has by then been subtracted.
+
+Measured in `tests/ft8_ap_look_past.rs` on sixty synthetic slots, `W9XYZ K1ABC RR73` at -22
+to -24 dB with both callsigns known: the message is found in 36, seven times with 26 to 31
+hard errors. A bound of 24 applied to the results keeps 29. Looked past, five of the seven
+are found by the same hypothesis on a later LLR set, with 14 to 24 hard errors, and the
+other two stand as they were found: 34 within the bound.
 
 | Switch | What it adds |
 |---|---|
-| `msg::ap::ApHint::max_errors` (`with_max_errors`) | `Some(n)`: a find under one of the hint's hypotheses (passes 5 to 11 and 13) with more than `n` hard errors is refused where it is made, and the loop goes on. It only tightens the decoder's own bound, and the blind `CQ` (pass 12) keeps that one. FT8's ladder (`ft8b.f90`); the generic pipeline of FT4 and FST4 does not read it |
+| `msg::ap::ApHint::look_past` (`with_look_past`) | `Some(n)`: a find under one of the hint's hypotheses (passes 5 to 11 and 13) with more than `n` hard errors is set aside and the loop goes on; it is the candidate's decode if no find with `n` or fewer follows. The blind `CQ` (pass 12) is never looked past. FT8's ladder (`ft8b.f90`); the generic pipeline of FT4 and FST4 does not read it |
 
 ### A budget for the list decoders (`list_budget`)
 
