@@ -208,3 +208,86 @@ which answers the same need with a cruder figure.
 |---|---|
 | `DecodeRequest::<Ft8>::baseline_band(low_hz, high_hz)` | the baseline of the request's decoders (the single pass and the SIC passes) is fitted over this band in place of the decode band. Not set, the default: the decode band, as WSJT-X |
 | `decoder::Ft8Extras::baseline_band` | the same on a `Decoder`, beside a narrow `DecodeParams::band_hz` |
+
+### The receiver's gain at the start of a period (`engine::rx_gain`)
+
+A receiver whose AGC follows the band raises its gain when the stations of a period stop,
+and holds it raised until those of the next one come up. In off-air recordings of such a
+receiver the first 0.6 s of a period stand over the rest of it: by 10.5 dB at the median
+over 362 periods of a busy 20 m band (6.8 dB at the tenth of them, 14.7 dB at the
+ninetieth), by 13.5 dB over 68 periods of 40 m, and by 0.4 dB over 268 periods of a 15 m
+band too weak to bring the AGC off its highest gain. The gain falls between 0.64 s and
+0.9 s, and the stations of those recordings start at 0.69 s at the median: the first Costas
+symbol of a signal that is on time lies across the fall, and an early signal has several
+symbols in the raised noise. Everything that sums over the period weighs that stretch by its
+level.
+
+JTDX has "AGCc" for this (`lib/agccft8.f90`, called from `lib/decoder.f90:143` when `nagcc`
+is set): the median over the decode band of the root of the spectrum, in each of the first
+ten and the last ten 80 ms steps of the period; each of those steps is divided by its own
+median, unless the largest is under 1.26 of the smallest, and the audio past 14.3 s is
+zeroed. `lib/sync8.f90:73` then normalises its Costas metric symbol by symbol. For FT4
+(`lib/ft4/agccft4.f90`, `lib/decoder.f90:2329`) the first 8192 samples of the period and
+the last 8192 are each divided by the median of the root of their own spectrum. The level
+it divides by is on an absolute scale (`fac1`), right for one audio level, and on a busy
+band the median of the passband is its signals as much as its noise. At the level of the
+recordings measured here it lowers the first 0.6 s of an FT8 period by 12.9 dB at the
+median, where the noise stands 10.5 dB up, and what follows 13.5 s by 7.6 dB, where the
+noise between the stations has dropped 3 to 4 dB and the gain has hardly begun to rise; in
+FT4 it lowers both ends by 13 dB, where the start stands 1.9 dB up.
+
+The module keeps the idea and changes the measurement. The gain of a step is measured
+against the middle of the same period, and only where the period has no signal: in the
+fifth of the passband's bins that are quietest over the middle, where what is left is the
+receiver's noise times its gain. The fifteen steps of the start (1.2 s) are fitted with the
+monotone sequence nearest to them, falling or rising, which takes the scatter of an 80 ms
+measurement out; the audio is divided by the fit, the gain between the centres of two steps
+read off the line through them. A step in which the sound card dropped samples is not
+measured, and takes its value from its neighbours. No sample is moved by more than 20 dB.
+
+Measured on recordings of one receiver with its AGC on, each series decoded by a caller that
+keeps one decoder over its consecutive periods (unique messages, of the first full-depth
+decode and of every pass together):
+
+| Recordings | As recorded | The start evened out |
+|---|---|---|
+| 20 m, FT8, 362 periods | 15 920 and 16 524 | 16 190 and 16 771 |
+| 40 m, 38 | 1685 and 1749 | 1708 and 1773 |
+| 80 m, 32 | 561 and 566 | 561 and 566 |
+| 40 m, another day, 68 | 3453 and 3582 | 3483 and 3622 |
+| 15 m, 268, the AGC at rest | 3679 and 3779 | 3693 and 3787 |
+| 20 m, FT4, 200 | 1264 and 1294 | 1299 and 1321 |
+| 20 m of another receiver, 38 | 1102 and 1132 | 1101 and 1131 |
+
+On the 20 m series, 161 messages are no longer found and 408 are new, most of them under
+-12 dB; 96 % of the new ones are from stations the series as recorded has in another period,
+as 99 % of all its messages are. JTDX's levelling alone, done to the audio to the letter
+ahead of this decoder (without `sync8.f90`'s change of metric, which this decoder has not),
+gives 16 024 and 16 601 on the 20 m series (`agccft8.f90`) and 1253 and 1283 on the FT4
+series (`agccft4.f90`).
+
+Only the start is evened out. After the last stations stop the gain holds for some 0.6 s
+before it rises, and by 14.06 s, where the recordings of the 20 m series end, it has hardly
+moved: with the end evened out as the start is, that series gives 16 174 and 16 750. The
+68 periods of 40 m run to 14.36 s, where the gain stands 10 dB up; they give 3501 and 3626
+so, against 3483 and 3624 with the start alone in the same probe, which is no difference
+such a series can show.
+
+False decodes, counted by the same caller on versions of the recordings that hold no signal
+(reversed in time, mirrored in frequency, and both): 30 as recorded and 38 evened out in
+the 1086 versions of the 20 m series, the 30 among the 38; seven of the eight more are in
+the mirrored version, where the band's signals keep their timing and none of them can be
+decoded. In the 1932 versions of the other six series there are 25 either way, 24 of them
+the same. In the recordings themselves the messages that come and go with the levelling
+were looked through for the plainly false, senders heard in no other period: 17 of those
+go and 13 come.
+
+| Function | What it does |
+|---|---|
+| `engine::rx_gain::start_gain_db(audio, middle_s)` | the gain of the first fifteen 80 ms steps against the middle of the period, dB, fitted; `None` when the audio does not reach the end of the middle |
+| `engine::rx_gain::level_start(audio, middle_s)` | divides the first 1.16 s of the audio by it and returns it |
+| `engine::rx_gain::MIDDLE_FT8`, `MIDDLE_FT4` | where the stations of a period are all on the air: 2 to 12 s, and 2 to 4.9 s |
+
+No decoder calls them, so nothing changes for a caller that does not: one that wants the
+start evened out does it to a period's audio before it hands the period over, FT4's as
+FT8's.

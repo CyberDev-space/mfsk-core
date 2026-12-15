@@ -54,6 +54,10 @@ pub mod llr;
 #[cfg(any(feature = "fft-rustfft", feature = "fft-extern"))]
 pub(crate) mod pipeline;
 pub mod protocol;
+// The receiver's gain at the start of a period, for a caller to even out before it decodes
+// (JTDX's "AGCc", `agccft8.f90`). No decoder calls it.
+#[cfg(any(feature = "fft-rustfft", feature = "fft-extern"))]
+pub mod rx_gain;
 pub mod scalar;
 // Audio read forward from a store (an SD card, a slice): the mode-independent half of a low-memory decoder.
 #[cfg(feature = "alloc")]
