@@ -59,6 +59,9 @@ pub mod protocol;
 #[cfg(any(feature = "fft-rustfft", feature = "fft-extern"))]
 pub mod rx_gain;
 pub mod scalar;
+// What a cell of FT8's coarse search spectrogram holds, pass by pass (JTDX's `sync8.f90:20-63`).
+#[cfg(any(feature = "fft-rustfft", feature = "fft-extern"))]
+pub mod search_cells;
 // Audio read forward from a store (an SD card, a slice): the mode-independent half of a low-memory decoder.
 #[cfg(feature = "alloc")]
 pub mod source;

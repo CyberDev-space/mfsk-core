@@ -113,18 +113,28 @@ pub use ft8dec_sic::{
 #[cfg(feature = "cells-flow")]
 pub use pre_bp_gate::{BpGate, CELLS_GATE, CELLS_GATE_OSD, CELLS_OSD_RANK, OsdRank};
 pub use types::{OsdMode, OsdSeeds};
+// The coarse search's spectrogram with JTDX's cells (`SearchCells`).
+#[cfg(not(feature = "old-s3-flow"))]
+mod cell_spectrogram;
 mod coarse_sync;
 mod fill_symbol_spectra;
 mod fine_sync_12k;
 mod osd_strategy;
 pub(crate) mod process_candidates;
 pub(crate) mod spectrogram;
+// A synthetic period for the tests of the coarse search (`cell_spectrogram`, `coarse_sync::cq`).
+#[cfg(all(test, not(feature = "old-s3-flow")))]
+mod synth_period;
 mod types;
 
 // Re-export the items that were previously defined inline in this
 // file so external callers (`embedded-shared`, integration tests,
 // sibling modules under `ft8/`) see the same
 // `mfsk_core::ft8::decode_block::*` paths.
+#[cfg(not(feature = "old-s3-flow"))]
+pub(crate) use cell_spectrogram::search_spectrogram;
+#[cfg(not(feature = "old-s3-flow"))]
+pub(crate) use coarse_sync::coarse_sync_cq_lag_dt;
 pub use coarse_sync::{
     GatedSearch, HARD_SYNC_POOL, PartialBlock2, SpecFill, coarse_allsum_len, coarse_sync,
     coarse_sync_banded, coarse_sync_gated, coarse_sync_gated_spec, coarse_sync_lag_dt,

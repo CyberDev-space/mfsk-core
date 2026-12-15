@@ -29,6 +29,12 @@ use super::types::{
 use crate::engine::source::{PcmSource, SliceSource};
 use crate::engine::sync::SyncCandidate;
 
+// The symbols of a `CQ` counted beside the Costas arrays, as JTDX counts them (`DecodeRequest::<Ft8>::search_cq`).
+#[cfg(not(feature = "old-s3-flow"))]
+mod cq;
+#[cfg(not(feature = "old-s3-flow"))]
+pub(crate) use cq::coarse_sync_cq_lag_dt;
+
 // ── Coarse sync ─────────────────────────────────────────────────────────────
 
 /// Smallest candidate list for which the dedupe compares `sync8.f90`'s integer-lag DT.

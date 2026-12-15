@@ -396,6 +396,12 @@ pub(in crate::ft8) struct PassCtx {
     /// apart from the band it searches (`DecodeRequest::<Ft8>::baseline_band`). `None`
     /// everywhere else: the decode band, as `get_spectrum_baseline(dd,nfa,nfb,sbase)`.
     pub baseline_band: Option<(i32, i32)>,
+    /// What a cell of the coarse search's spectrogram holds in each pass
+    /// (`DecodeRequest::<Ft8>::search_cells`). The power everywhere else, as `sync8.f90`.
+    pub search_cells: crate::engine::search_cells::SearchCells,
+    /// Whether the coarse search counts the symbols of a `CQ` beside the Costas arrays
+    /// (`DecodeRequest::<Ft8>::search_cq`). Off everywhere else, as `sync8.f90`.
+    pub search_cq: bool,
     /// Whether the AP passes may run. `ft8_decode.f90` sets `npasses=5`
     /// (blind passes only) while `nzhsym < 50`, i.e. in the early
     /// checkpoint; the final one and everything without a checkpoint
@@ -481,6 +487,8 @@ impl PassCtx {
         contest: false,
         audio_end: None,
         baseline_band: None,
+        search_cells: crate::engine::search_cells::SearchCells::Power,
+        search_cq: false,
         ap: true,
         skip_d: false,
         osd_seeds: OsdSeeds::Faithful,
@@ -584,6 +592,20 @@ impl PassCtx {
     pub(in crate::ft8) const fn baseline_over(self, baseline_band: Option<(i32, i32)>) -> PassCtx {
         PassCtx {
             baseline_band,
+            ..self
+        }
+    }
+
+    /// This context with the coarse search's cells and whether it counts the symbols of a `CQ`
+    /// ([`search_cells`](Self::search_cells), [`search_cq`](Self::search_cq)).
+    pub(in crate::ft8) const fn search_as(
+        self,
+        search_cells: crate::engine::search_cells::SearchCells,
+        search_cq: bool,
+    ) -> PassCtx {
+        PassCtx {
+            search_cells,
+            search_cq,
             ..self
         }
     }

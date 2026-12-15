@@ -291,3 +291,80 @@ go and 13 come.
 No decoder calls them, so nothing changes for a caller that does not: one that wants the
 start evened out does it to a period's audio before it hands the period over, FT4's as
 FT8's.
+
+### JTDX's coarse search: the cells and the symbols of a `CQ` (`search_cells`, `search_cq`)
+
+JTDX's `sync8.f90` (2.2.159) searches as WSJT-X's does, over the same 1920-sample spectra, the
+same carriers and lags, the same two channels, and changes four things in it. Two of them are
+taken, each behind its own switch.
+
+**The cells, pass by pass** (`lib/sync8.f90:20-63`). WSJT-X scores the Costas arrays on the
+power of each bin in every pass of a decode that subtracts. JTDX changes what a cell holds from
+pass to pass: the magnitude in passes 1, 4 and 7, the power in 2, 5 and 8, and `|re| + |im|` in
+3, 6 and 9. The magnitude and `|re| + |im|` grow with the amplitude where the power grows with its
+square, so in those passes a strong tone among the bins the metric takes for a signal's noise
+weighs less against the signal, and each pass ranks what the passes before it left by another
+figure.
+
+**The symbols of a `CQ`** (`lib/sync8.f90:135-152`). A standard message starts with its first
+callsign, 28 bits, and a plain `CQ` puts 2 there: the nine symbols after the first Costas array
+carry 27 of those bits, tone 0 in the first eight and tone 1 in the ninth. JTDX takes them as
+known. For each carrier and lag it scores the Costas arrays alone and the Costas arrays with
+those nine symbols, over the three arrays and over the last two, and keeps the best of the four
+(`syncf`, `syncs`). JTDX measures a symbol's noise over the 17 bins from the carrier up less
+the bin past the tone; here each of the four figures is WSJT-X's, the tones against the other
+six of the seven Costas tones, `t / ((t0 - t) / 6)`, with the nine symbols' tones and their seven
+bins added to `t` and `t0`. With JTDX's noise the search found fewer messages (below).
+
+Measured on off-air recordings of FT8 cut into quarter hours, each quarter decoded by a caller
+that keeps one decoder over its consecutive periods (unique messages, of every pass together):
+
+| Recordings | WSJT-X's search | JTDX's cells | and the symbols of a `CQ` |
+|---|---|---|---|
+| 20 m, 362 periods | 16 470 | 16 574 | 16 599 |
+| 15 m, 268 | 3763 | 3762 | 3765 |
+| 40 m, 38 | 1749 | 1767 | 1770 |
+| 80 m, 32 | 566 | 566 | 569 |
+| 40 m, another day, 68 | 3582 | 3596 | 3606 |
+| 20 m of another receiver, 38 | 1132 | 1137 | 1136 |
+| all | 27 262 | 27 402 | 27 445 |
+
+Against WSJT-X's search 264 messages are new and 81 are no longer found, both weak (-18 and
+-19 dB at the median), 45 % and 43 % of them a `CQ`; 94 % of the new ones are from stations the
+recordings have in another period, as 83 % of the lost ones are. The symbols of a `CQ` alone,
+over JTDX's cells: 93 new, 59 % of them a `CQ`, and 50 lost.
+
+False decodes, counted by the same caller on versions of the recordings that hold no signal
+(reversed in time, mirrored in frequency, and both; 2418 versions): 55 with WSJT-X's search, 56
+with JTDX's cells and 56 with the symbols of a `CQ` as well, 47 of them among the 55. Of the
+nine that are new, five carry a callsign whose country does not hold their square or a callsign
+of no country, the three `CQ`s among them, and four are messages of other kinds than a QSO's:
+telemetry, a DXpedition's, a roger with a square and an RTTY contest's exchange.
+
+What else JTDX changes was measured on the first quarter hour of each of the six series, against
+the search with JTDX's cells alone or with neither, and is not taken:
+
+| What else JTDX does | Messages | False decodes |
+|---|---|---|
+| the frame: the first and the last of the 1920 samples raised by 1.9, and 201 samples tapered to nothing either side (`sync8.f90:24-28`, `cwfilter.f90:65-69`), against WSJT-X's search | -18 | -3 |
+| the noise of the metric: the 17 bins from the carrier up less the bin past the tone (`sync8.f90:116-155`), against WSJT-X's search | -43 | +3 |
+| that noise and the nine symbols of a `CQ` (`sync8.f90:135-152`), against WSJT-X's search | -60 | +3 |
+| the metric of the branch JTDX takes under its AGCc (`sync8.f90:73-113`), each symbol's tone against the others on its own, averaged, against JTDX's cells alone | +28 | +11 |
+| the same with the nine symbols of a `CQ` from the second pass on | +31 | +11 |
+| a lower threshold in the magnitude and `\|re\| + \|im\|` passes, 1.14 for 1.3, against JTDX's cells alone | +37 | +12 |
+
+On the same quarter hours the symbols of a `CQ` on WSJT-X's figure gave +14 messages and +2
+false decodes against WSJT-X's search, and +19 and +1 over JTDX's cells; over all the quarter
+hours, +43 and none (above). These measurements were made with a probe that read the samples
+unrounded in the power passes too; here those passes keep WSJT-X's spectrogram bit for bit, which
+moved one message of the first quarter hours from the plain decode to a7 and gave two more
+messages over the whole of 20 m.
+
+| Switch | What it does |
+|---|---|
+| `DecodeRequest::<Ft8>::search_cells(cells)` | the cells of the coarse search of the request's decoders (the single pass and the SIC passes; each checkpoint of `sic_early` counts its passes from the first): `SearchCells::ByPass`, JTDX's, or `SearchCells::Power`, WSJT-X's and the default |
+| `DecodeRequest::<Ft8>::search_cq(on)` | the request's coarse search counts the symbols of a `CQ`; off by default |
+| `decoder::Ft8Extras::search_cells`, `search_cq` | the same on a `Decoder` |
+| `engine::search_cells::SearchCells` | the choice of cells |
+
+The sniper and the block decoders search as WSJT-X whatever is set.

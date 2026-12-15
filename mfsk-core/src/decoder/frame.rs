@@ -305,6 +305,14 @@ pub struct Ft8Extras {
     /// of the passband gives the signal (`DecodeRequest::<Ft8>::baseline_band`). `None`
     /// (the default): the decode band, as WSJT-X. Not for the sniper.
     pub baseline_band: Option<(f32, f32)>,
+    /// What a cell of the coarse search's spectrogram holds in each pass
+    /// (`DecodeRequest::<Ft8>::search_cells`): [`SearchCells::Power`](crate::engine::search_cells::SearchCells),
+    /// the default, as WSJT-X; [`SearchCells::ByPass`](crate::engine::search_cells::SearchCells), JTDX's. Not for the sniper.
+    pub search_cells: crate::engine::search_cells::SearchCells,
+    /// Whether the coarse search counts the nine data symbols a `CQ` fixes beside the Costas
+    /// arrays, as JTDX (`DecodeRequest::<Ft8>::search_cq`). Off by default, as WSJT-X. Not for
+    /// the sniper.
+    pub search_cq: bool,
     /// WSJT-X's a7 list decoder (`ft8_a7.f90`), fed by the decoder's own
     /// decodes of period `n - 2`.
     pub a7: bool,
@@ -1056,6 +1064,8 @@ fn ft8_decode(
             if let Some((low, high)) = extras.baseline_band {
                 req = req.baseline_band(low, high);
             }
+            req = req.search_cells(extras.search_cells);
+            req = req.search_cq(extras.search_cq);
             req.wsjtx_low_depth = s.low_depth;
             req.given_candidates = given.map(|g| g.0);
             if let Some(g) = given {

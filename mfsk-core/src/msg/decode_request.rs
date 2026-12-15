@@ -929,6 +929,14 @@ pub struct DecodeRequest<'a, P: FrameDecodable, Pol: MessagePolicy = DefaultPoli
     /// decode band. Set by `DecodeRequest::<Ft8>::baseline_band`; `None` by default.
     #[cfg_attr(not(feature = "ft8"), allow(dead_code))]
     pub(crate) baseline_band: Option<(f32, f32)>,
+    /// FT8 only: what a cell of the coarse search's spectrogram holds in each pass. Set by
+    /// `DecodeRequest::<Ft8>::search_cells`; the power, as WSJT-X, by default.
+    #[cfg_attr(not(feature = "ft8"), allow(dead_code))]
+    pub(crate) search_cells: crate::engine::search_cells::SearchCells,
+    /// FT8 only: whether the coarse search counts the symbols of a `CQ` beside the Costas
+    /// arrays. Set by `DecodeRequest::<Ft8>::search_cq`; off by default.
+    #[cfg_attr(not(feature = "ft8"), allow(dead_code))]
+    pub(crate) search_cq: bool,
     /// FT8 only: the budget of the a7 and a8 list decoders. Set by
     /// `DecodeRequest::<Ft8>::list_budget`; `None`, the default: they ask nothing.
     #[cfg_attr(not(feature = "ft8"), allow(dead_code))]
@@ -991,6 +999,8 @@ impl<'a, P: FrameDecodable> DecodeRequest<'a, P, DefaultPolicy> {
             grid_rr73: false,
             audio_end: None,
             baseline_band: None,
+            search_cells: crate::engine::search_cells::SearchCells::Power,
+            search_cq: false,
             list_budget: None,
             given_candidates: None,
             on_result: None,
@@ -1315,6 +1325,8 @@ impl<'a, P: SupportsMessageFilter, Pol: MessagePolicy> DecodeRequest<'a, P, Pol>
             grid_rr73: self.grid_rr73,
             audio_end: self.audio_end,
             baseline_band: self.baseline_band,
+            search_cells: self.search_cells,
+            search_cq: self.search_cq,
             list_budget: self.list_budget,
             given_candidates: self.given_candidates,
             on_result: self.on_result,

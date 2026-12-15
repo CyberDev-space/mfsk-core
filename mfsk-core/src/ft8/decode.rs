@@ -690,12 +690,7 @@ fn decode_frame_inner<Pol: MessagePolicy>(
     // the caller's candidates, if any, in place of the search's (`Decoder::<Ft8>::decode_candidates`); everything after is the same path
     let mut candidates = match given {
         Some(g) => g.iter().take(max_cand).cloned().collect(),
-        None => {
-            let spec = crate::ft8::decode_block::compute_spectrogram(audio, freq_max);
-            crate::ft8::decode_block::coarse_sync_lag_dt(
-                &spec, freq_min, freq_max, sync_min, max_cand,
-            )
-        }
+        None => search_pass(audio, freq_min, freq_max, sync_min, max_cand, pass, 0),
     };
     promote_near_rx(&mut candidates, qso_freqs.rx);
     budget_report.note_candidates(candidates.len());
@@ -1018,12 +1013,9 @@ fn sic_inner_passes_with_cache<
                 })
                 .cloned()
                 .collect(),
-            None => {
-                let spec = crate::ft8::decode_block::compute_spectrogram(residual, freq_max);
-                crate::ft8::decode_block::coarse_sync_lag_dt(
-                    &spec, freq_min, freq_max, sync_min, max_cand,
-                )
-            }
+            None => search_pass(
+                residual, freq_min, freq_max, sync_min, max_cand, base_pass, ipass,
+            ),
         };
         promote_near_rx(&mut candidates, qso_freqs.rx);
         budget.report.note_candidates(candidates.len());
@@ -1912,6 +1904,32 @@ impl<'a, Pol: MessagePolicy> DecodeRequest<'a, Ft8, Pol> {
         self
     }
 
+    /// What a cell of the coarse search's spectrogram holds in each pass. `sync8.f90` scores
+    /// the Costas arrays on the power of each bin in every pass; JTDX's `sync8.f90:20-63`
+    /// (JTDX 2.2.159) on the magnitude in passes 1, 4 and 7, the power in 2, 5 and 8 and
+    /// `|re| + |im|` in 3, 6 and 9 ([`SearchCells::ByPass`](crate::engine::search_cells::SearchCells)).
+    /// The pass is that of the request's subtracting decode (each checkpoint of `sic_early`
+    /// counts its own from the first); a single pass is the first. The rest of the search is
+    /// WSJT-X's. Taken by the request's own decoders (the single pass and the SIC passes); the
+    /// sniper and the block decoders search as WSJT-X. The power by default, as WSJT-X.
+    pub fn search_cells(mut self, cells: crate::engine::search_cells::SearchCells) -> Self {
+        self.search_cells = cells;
+        self
+    }
+
+    /// The coarse search counts the nine data symbols a plain `CQ` fixes beside the Costas
+    /// arrays: the symbols after the first array, tone 0 in eight and tone 1 in the ninth. For
+    /// each carrier and lag it keeps the best of the Costas arrays alone and with those symbols,
+    /// over the three arrays and over the last two, as JTDX's `sync8.f90:116-155` (JTDX 2.2.159)
+    /// does; each of the four is WSJT-X's figure, the tones against the other six of the seven
+    /// Costas tones, where JTDX has its own noise. A `CQ` scores higher, anything else as
+    /// before. Taken by the request's own decoders (the single pass and the SIC passes); the
+    /// sniper and the block decoders search as WSJT-X. Off by default, as WSJT-X.
+    pub fn search_cq(mut self, on: bool) -> Self {
+        self.search_cq = on;
+        self
+    }
+
     /// Fit the noise baseline the SNR is measured against over `low_hz..high_hz`, in place
     /// of the band that is searched.
     ///
@@ -2216,6 +2234,36 @@ fn base_pass_of<Pol: MessagePolicy>(req: &DecodeRequest<'_, Ft8, Pol>) -> PassCt
             req.baseline_band
                 .map(|(low, high)| (low.round() as i32, high.round() as i32)),
         )
+        .search_as(req.search_cells, req.search_cq)
+}
+
+/// The coarse search of pass `pass` (from 0) of `audio`: `sync8.f90`'s, on the spectrogram whose
+/// cells the pass's context asks for ([`PassCtx::search_cells`]), with the symbols of a `CQ` when
+/// it asks for them ([`PassCtx::search_cq`]).
+fn search_pass<S: crate::engine::source::AudioSample>(
+    audio: &[S],
+    freq_min: f32,
+    freq_max: f32,
+    sync_min: f32,
+    max_cand: usize,
+    ctx: PassCtx,
+    pass: usize,
+) -> Vec<SyncCandidate> {
+    #[cfg(not(feature = "old-s3-flow"))]
+    let spec =
+        crate::ft8::decode_block::search_spectrogram(audio, freq_max, ctx.search_cells, pass);
+    #[cfg(not(feature = "old-s3-flow"))]
+    if ctx.search_cq {
+        return crate::ft8::decode_block::coarse_sync_cq_lag_dt(
+            &spec, freq_min, freq_max, sync_min, max_cand,
+        );
+    }
+    #[cfg(feature = "old-s3-flow")]
+    let spec = {
+        let _ = (ctx, pass);
+        crate::ft8::decode_block::compute_spectrogram(audio, freq_max)
+    };
+    crate::ft8::decode_block::coarse_sync_lag_dt(&spec, freq_min, freq_max, sync_min, max_cand)
 }
 
 /// WSJT-X's EME-delay display shift (`ft8_decode.f90:234`,
