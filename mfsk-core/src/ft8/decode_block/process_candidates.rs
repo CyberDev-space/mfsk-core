@@ -2403,6 +2403,10 @@ pub(in crate::ft8) fn process_one_candidate_inner<Pol: MessagePolicy>(
     // `BpAll` and `BpAllOsd` enable the deeper stages; plain
     // `Bp` stops after step 1.
     let mut accepted: Option<(crate::fec::ldpc::bp::BpResult, u8)> = None;
+    // WSJT-X's `qual` of the find when an a-priori pass of the ladder makes it
+    // ([`DecodeResult::quality`]).
+    #[cfg_attr(not(feature = "fft-rustfft"), allow(unused_mut))]
+    let mut ap_quality: Option<f32> = None;
 
     // Step 1: fast llra. The LLR / BP scalar is selected at compile
     // time via `fixed-point` (Q11i16) or default (f32) — see the
@@ -2842,6 +2846,11 @@ pub(in crate::ft8) fn process_one_candidate_inner<Pol: MessagePolicy>(
                     Some(check_crc14),
                 ) && validate(bp.message77, bp.hard_errors)
                 {
+                    ap_quality = Some(crate::engine::frame::wsjtx_qual(
+                        bp.hard_errors,
+                        &llr_ap,
+                        &bp.codeword,
+                    ));
                     accepted = Some((bp, *pass_id));
                     break 'ap_outer;
                 }
@@ -2883,6 +2892,14 @@ pub(in crate::ft8) fn process_one_candidate_inner<Pol: MessagePolicy>(
                             hard_errors: osd.hard_errors,
                             iterations: 0,
                         };
+                        // The OSD's own count of hard errors, against the BP sum it worked
+                        // on, and `dmin` against the LLRs the pass started from, as
+                        // `decode174_91.f90:139-144` leaves them.
+                        ap_quality = Some(crate::engine::frame::wsjtx_qual(
+                            bp.hard_errors,
+                            &llr_ap,
+                            &bp.codeword,
+                        ));
                         accepted = Some((bp, *pass_id));
                         break 'ap_outer;
                     }
@@ -2985,6 +3002,7 @@ pub(in crate::ft8) fn process_one_candidate_inner<Pol: MessagePolicy>(
         pass: pass_id,
         method: method_of_pass(pass_id),
         sync_cv,
+        quality: ap_quality,
         snr_db,
     })
 }

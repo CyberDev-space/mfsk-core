@@ -446,6 +446,36 @@ pub struct DecodeResult {
     /// stable channels, elevated under QSB or fading.
     pub sync_cv: f32,
     pub snr_db: f32,
+    /// WSJT-X's decode quality, `qual`, for a decode that took something as known: a find of
+    /// an a-priori pass of FT8's ladder, of FT4's or of FST4's, of a7, of a8. `ft8_decoded`,
+    /// `ft4_decoded` and `fst4_decoded` mark such a decode `?` when it is under 0.17
+    /// (`decoder_callbacks.f90:464-467`, `:547-550`, `:605-608`: `nap /= 0` and
+    /// `qual < 0.17`). For a pass of FT8 or FT4 it is `1 - (nharderrors + dmin) / 60`
+    /// (`ft8_decode.f90:233`, `ft4_decode.f90:452`), `dmin` being the soft distance of the
+    /// codeword from the LLR set it was found on (`wsjtx_qual`). FT4's is the figure of the
+    /// set the find was made on: `ft4_decode.f90` makes its a-priori passes on `llrc` alone,
+    /// the rung here on every set of the ladder. For a find of FST4's it is a constant `0.0`
+    /// (`fst4_decode.f90:624`); for a7 `1.0` (`ft8_decode.f90:278`); for a8 `1.0`, or `0.16`
+    /// where `plog < -147` (`:301-302`). `None` for a decode with nothing taken as known,
+    /// where WSJT-X computes the figure and never reads it, and for a find of the cells
+    /// flow's a-priori rung.
+    pub quality: Option<f32>,
+}
+
+/// `qual` of an a-priori pass: `1 - (nharderrors + dmin) / 60` (`ft8_decode.f90:233`,
+/// `ft4_decode.f90:452`). `dmin` is the sum of `|llr|` over the bits whose hard decision
+/// disagrees with `codeword` (`decode174_91.f90:82-85`, and `:141-144` after an OSD, which
+/// takes it against the same LLRs and not against the BP sums the OSD worked on). `llr` is
+/// the set the decoder was given, the locked bits at their a-priori magnitude: a decode
+/// keeps those, so they add nothing.
+pub(crate) fn wsjtx_qual(hard_errors: u32, llr: &[f32], codeword: &[u8]) -> f32 {
+    let dmin: f32 = llr
+        .iter()
+        .zip(codeword)
+        .filter(|&(&l, &bit)| (l >= 0.0) != (bit == 1))
+        .map(|(l, _)| l.abs())
+        .sum();
+    1.0 - (hard_errors as f32 + dmin) / 60.0
 }
 
 impl DecodeResult {
@@ -462,5 +492,21 @@ impl DecodeResult {
         self.info[..77]
             .try_into()
             .expect("DecodeResult::info holds at least 77 bits")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wsjtx_qual;
+
+    /// `dmin` is the magnitude of each LLR that speaks against its bit of the codeword, and
+    /// the hard errors are the caller's.
+    #[test]
+    fn qual_is_one_less_a_sixtieth_of_the_two_distances() {
+        // Bits 1 and 2 are spoken against: |-1.0| + |0.5|.
+        let q = wsjtx_qual(2, &[2.0, -1.0, 0.5, -0.25], &[1, 1, 0, 0]);
+        assert!((q - (1.0 - 3.5 / 60.0)).abs() < 1e-6, "{q}");
+        // Nothing spoken against, a zero LLR being a one (`llr .ge. 0`).
+        assert_eq!(wsjtx_qual(0, &[1.0, -1.0, 0.0], &[1, 0, 1]), 1.0);
     }
 }

@@ -3618,6 +3618,7 @@ mod tests {
                     pass: 0,
                     method: None,
                     sync_cv: 0.0,
+                    quality: None,
                     snr_db: 0.0,
                 };
                 let mut residual2 = residual.clone();

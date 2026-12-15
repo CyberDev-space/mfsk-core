@@ -592,6 +592,8 @@ struct A8Hit {
     dt_sec: f32,
     hard: u32,
     snr_db: f32,
+    /// `ft8_a8d.f90:151-189`: the log of the probability the symbols give the message.
+    plog: f32,
 }
 
 fn a8_decode(
@@ -789,6 +791,7 @@ fn a8_decode(
         dt_sec: tbest,
         hard: nhard,
         snr_db,
+        plog,
     })
 }
 
@@ -853,6 +856,7 @@ fn result_of(
             _ => None,
         },
         sync_cv: 0.0,
+        quality: None,
         snr_db: snr,
     }
 }
@@ -913,7 +917,7 @@ pub(crate) fn run(
             if seen(&hit.message77, &out) {
                 continue;
             }
-            let r = result_of(
+            let mut r = result_of(
                 &hit.message77,
                 hit.freq_hz,
                 hit.dt_sec,
@@ -921,6 +925,8 @@ pub(crate) fn run(
                 hit.snr_db,
                 PASS_ID_A7,
             );
+            // `ft8_decode.f90:278`.
+            r.quality = Some(1.0);
             on_new(&r);
             out.push(r);
         }
@@ -949,7 +955,7 @@ pub(crate) fn run(
         )
         && !seen(&hit.message77, &out)
     {
-        let r = result_of(
+        let mut r = result_of(
             &hit.message77,
             hit.freq_hz,
             hit.dt_sec,
@@ -957,6 +963,8 @@ pub(crate) fn run(
             hit.snr_db,
             PASS_ID_A8,
         );
+        // `ft8_decode.f90:301-302`.
+        r.quality = Some(if hit.plog < -147.0 { 0.16 } else { 1.0 });
         on_new(&r);
         out.push(r);
     }

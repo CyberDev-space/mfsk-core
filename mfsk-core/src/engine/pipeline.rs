@@ -656,6 +656,39 @@ pub(crate) struct LadderCtx<'a, A> {
     pub(crate) sync_cv: f32,
 }
 
+/// [`DecodeResult::quality`] of a find of FT4's a-priori rung: `qual` as `ft4_decode.f90:452` has it. `llr` is the set the
+/// rung decoded on and `mask`/`values` its hypothesis; the locked bits count at the magnitude the codec gave them
+/// (`max|llr| * AP_MAG_SCALE`, upstream's `apmag`), as in the `llr` upstream hands `decode174_91` (`ft4_decode.f90:406`).
+/// The codeword is encoded again from the decode's bits: the codec's result does not carry it. Upstream makes these
+/// passes on `llrc` alone and the rung on every set of the ladder, so this is the figure of the set the find was made on.
+fn ap_rung_quality<P: GenericPipelineProtocol>(
+    fec: &P::Fec,
+    d: &DecodeResult,
+    llr: &[f32],
+    mask: &[u8],
+    values: &[u8],
+) -> f32
+where
+    P::Fec: BpPooledFec,
+{
+    // As decoded: `finish` took FT4's scramble off the message, and the XOR undoes itself.
+    let mut info = d.info.to_vec();
+    descramble_info::<P>(&mut info);
+    let mut codeword = vec![0u8; llr.len()];
+    super::FecCodec::encode(fec, &info, &mut codeword);
+    let apmag = llr.iter().fold(0.0f32, |m, l| m.max(l.abs())) * <P as Protocol>::AP_MAG_SCALE;
+    let llr_ap: Vec<f32> = llr
+        .iter()
+        .zip(mask.iter().zip(values))
+        .map(|(&l, (&m, &v))| match (m != 0, v != 0) {
+            (false, _) => l,
+            (true, true) => apmag,
+            (true, false) => -apmag,
+        })
+        .collect();
+    super::frame::wsjtx_qual(d.hard_errors, &llr_ap, &codeword)
+}
+
 /// The decode of one candidate from its symbol spectra `cs` on: the LLR staircase with BP on each rung, the OSD escalation and
 /// the a-priori rung (WSJT-X `ft4_decode.f90` / `fst4_decode.f90`; the comments below say where each step comes from).
 /// `snr(cs, itone)` gives a decode's SNR: the caller's, because the baseband path's `P::snr_db` reads its `cd0`.
@@ -754,6 +787,7 @@ where
             pass,
             method: Some(method),
             sync_cv,
+            quality: None,
             snr_db,
         })
     };
@@ -1023,13 +1057,22 @@ where
                 // `msg::pipeline_ap::ap_passes`, so an AP-assisted
                 // decode is distinguishable from an earned one and
                 // says which hypothesis carried it.
-                && let Some(d) = finish(
+                && let Some(mut d) = finish(
                     r,
                     *ap_pass_id,
                     DecodeMethod::ap_from_pass(*ap_pass_id),
                     true,
                 )
             {
+                // The figure by which `ft4_decoded` and `fst4_decoded` mark a find of these
+                // passes `?` (`decoder_callbacks.f90:547-550`, `:605-608`): FT4's `qual`
+                // (`ft4_decode.f90:452`); FST4's decoder hands a constant `0.0`
+                // (`fst4_decode.f90:624`), so each of its finds here is marked.
+                if P::ID == super::ProtocolId::Ft4 {
+                    d.quality = Some(ap_rung_quality::<P>(&fec, &d, llr, mask, values));
+                } else if fst4 {
+                    d.quality = Some(0.0);
+                }
                 return Some(d);
             }
         }

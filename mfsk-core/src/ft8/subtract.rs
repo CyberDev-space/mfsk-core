@@ -153,6 +153,7 @@ mod tests {
             pass: 0,
             method: None,
             sync_cv: 0.0,
+            quality: None,
             snr_db: 0.0,
         };
 
@@ -190,6 +191,7 @@ mod tests {
             pass: 0,
             method: None,
             sync_cv: 0.0,
+            quality: None,
             snr_db: 0.0,
         };
         subtract_signal_lpf(&mut audio, &result);

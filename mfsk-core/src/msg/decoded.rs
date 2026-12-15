@@ -294,6 +294,7 @@ mod tests {
             pass: 1,
             method: None,
             sync_cv: 0.1,
+            quality: None,
             snr_db: -5.0,
         };
 

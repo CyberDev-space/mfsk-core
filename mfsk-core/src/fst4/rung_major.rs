@@ -407,6 +407,7 @@ where
                 crate::engine::frame::DecodeMethod::Bp
             }),
             sync_cv: 0.0,
+            quality: None,
             // Measurable here after all, and cheap: the refined
             // baseband this candidate already holds is 111 Hz wide
             // where the signal occupies ~12, so the noise can be read

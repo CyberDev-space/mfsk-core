@@ -124,3 +124,30 @@ and the list is read in the time left, and the decode is back by the deadline.
 |---|---|
 | `decoder::SlotInput::list_budget` | a check asked before each message of the a7 list and before a8; once it says no nothing more of the lists is looked for, and the result says a budget ran out (`BudgetReport::exhausted`). The same check as `budget` holds the whole decode to the one budget. `None`, the default: the lists ask nothing, as before |
 | `DecodeRequest::<Ft8>::list_budget` | the same on a request |
+
+### WSJT-X's decode quality (`quality`)
+
+`ft8_decoded`, `ft4_decoded` and `fst4_decoded` put `?` after a decode that took something as
+known when its `qual` is under 0.17 (`decoder_callbacks.f90:464-467`, `:547-550`, `:605-608`:
+`nap /= 0` and `qual < 0.17`), and WSJT-X keeps a decode so marked from PSK Reporter. The
+figure is `1 - (nharderrors + dmin) / 60` for an a-priori pass (`ft8_decode.f90:233`,
+`ft4_decode.f90:452`), `dmin` being the sum of `|llr|` over the bits of the codeword that the
+LLRs it was found on disagree with (`decode174_91.f90:82-85`, `:139-144`); a constant for the
+list decoders and for FST4. A decode here carried its hard errors and not `dmin`, so a caller
+could not tell the decodes WSJT-X marks from the ones it does not.
+
+Against `jt9`: on ft8_lib's 22 recordings `jt9 -8 -d 3` of WSJT-X v3.3.0-beta6 prints `a1`
+after eleven decodes and `?` before three of them (`tests/fixtures/ft8_lib_jt9_beta6.tsv`).
+This decoder makes ten of the eleven by the same hypothesis, and their figures are 0.077,
+0.1665 and 0.1678 for the three `jt9` marks and 0.1703 to 0.50 for the seven it does not
+(`tests/decode_quality.rs`; the eleventh it reads with nothing assumed).
+
+FT4's figure is that of the LLR set the find was made on. `ft4_decode.f90` makes its
+a-priori passes on `llrc` alone and the rung here tries every set of the ladder, so a find
+made on another set carries another figure than `jt9` prints. On 200 off-air periods of FT4,
+of the seven `a1` decodes this decoder and `jt9` 3.0.2 both make, none marked by `jt9`, five
+are over the limit here and two under it (0.12 and 0.15).
+
+| Field | What it holds |
+|---|---|
+| `engine::frame::DecodeResult::quality` | `Some(qual)` for a find of an a-priori pass of FT8's ladder (`ft8b.f90`) and of FT4's rung; `Some(0.0)` for one of FST4's (`fst4_decode.f90:624`, a constant); `Some(1.0)` for a7 (`ft8_decode.f90:278`); `Some(1.0)` for a8, `Some(0.16)` where `plog < -147` (`:301-302`). `None` for a decode with nothing taken as known, and for the cells flow's a-priori rung. Nothing else of a decode changes |

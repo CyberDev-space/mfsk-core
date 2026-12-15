@@ -1367,6 +1367,7 @@ mod detail_tests {
             pass,
             method: None,
             sync_cv: 0.0,
+            quality: None,
             snr_db: -10.0,
         }
     }
