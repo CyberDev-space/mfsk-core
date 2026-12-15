@@ -392,6 +392,10 @@ pub(in crate::ft8) struct PassCtx {
     /// many ([`Self::np2`]), and the fine sync compares its positions over the same symbols.
     /// `None` everywhere else: `NP2`, position by position, as `ft8b.f90` and `sync8d.f90`.
     pub audio_end: Option<i32>,
+    /// The band the noise baseline of the SNR is fitted over, Hz, when the caller gave one
+    /// apart from the band it searches (`DecodeRequest::<Ft8>::baseline_band`). `None`
+    /// everywhere else: the decode band, as `get_spectrum_baseline(dd,nfa,nfb,sbase)`.
+    pub baseline_band: Option<(i32, i32)>,
     /// Whether the AP passes may run. `ft8_decode.f90` sets `npasses=5`
     /// (blind passes only) while `nzhsym < 50`, i.e. in the early
     /// checkpoint; the final one and everything without a checkpoint
@@ -476,6 +480,7 @@ impl PassCtx {
         low_depth: false,
         contest: false,
         audio_end: None,
+        baseline_band: None,
         ap: true,
         skip_d: false,
         osd_seeds: OsdSeeds::Faithful,
@@ -572,6 +577,25 @@ impl PassCtx {
     /// This context with the end of the caller's audio ([`audio_end`](Self::audio_end)).
     pub(in crate::ft8) const fn read_to(self, audio_end: Option<i32>) -> PassCtx {
         PassCtx { audio_end, ..self }
+    }
+
+    /// This context with the band of the SNR's noise baseline
+    /// ([`baseline_band`](Self::baseline_band)).
+    pub(in crate::ft8) const fn baseline_over(self, baseline_band: Option<(i32, i32)>) -> PassCtx {
+        PassCtx {
+            baseline_band,
+            ..self
+        }
+    }
+
+    /// The band `sbase` is fitted over in a decode of `freq_min..freq_max`: the caller's
+    /// when it gave one, the decode band otherwise.
+    #[cfg(all(feature = "fft-rustfft", feature = "std"))]
+    pub(in crate::ft8) fn baseline_of(self, freq_min: f32, freq_max: f32) -> (f32, f32) {
+        match self.baseline_band {
+            Some((low, high)) => (low as f32, high as f32),
+            None => (freq_min, freq_max),
+        }
     }
 
     /// How many samples of the 3200-sample baseband the symbol spectra read: `NP2=2812` of

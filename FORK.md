@@ -176,3 +176,35 @@ are over the limit here and two under it (0.12 and 0.15).
 | Field | What it holds |
 |---|---|
 | `engine::frame::DecodeResult::quality` | `Some(qual)` for a find of an a-priori pass of FT8's ladder (`ft8b.f90`) and of FT4's rung; `Some(0.0)` for one of FST4's (`fst4_decode.f90:624`, a constant); `Some(1.0)` for a7 (`ft8_decode.f90:278`); `Some(1.0)` for a8, `Some(0.16)` where `plog < -147` (`:301-302`). `None` for a decode with nothing taken as known, and for the cells flow's a-priori rung. Nothing else of a decode changes |
+
+### The SNR of a narrow decode (`baseline_band`)
+
+`sync8.f90:45` fits the noise baseline over the decode band
+(`get_spectrum_baseline(dd,nfa,nfb,sbase)`), and `ft8b.f90:479` measures a decode's SNR,
+`xsnr2`, against the fit at the signal's frequency. Searched over the passband, that is the
+passband's noise. Decoding a period again where the operator listens, WSJT-X searches 20 Hz
+either side of the QSO frequency (`nagain`, `ft8_decode.f90:165-169`), and 40 Hz hold little
+but the signal that is looked for: the fit sits at the signal's own level. WSJT-X reports its
+other estimate in that case, `xsnr`, the signal's tones against the tone four away
+(`ft8b.f90:468-485`), which is not on the scale of the reports of an ordinary decode, and
+judges by it whether the decode is a likely false one (`nsync <= 10` and under -25 dB,
+`:486`). This decoder has `xsnr2` alone, so a narrow decode reported, and judged, a signal
+against itself.
+
+A synthetic signal in white noise (`tests/ft8_baseline_band.rs`), the SNR reported for it:
+
+| Sent at | Decoded over 100-3000 Hz | Over 40 Hz | Over 40 Hz, the baseline of 100-3000 Hz |
+|---|---|---|---|
+| -16 dB | -16.8 | -21.0 | -16.8 |
+| -8 dB | -8.3 | -17.2 | -8.3 |
+| +2 dB | +1.9 | -16.2 | +1.9 |
+
+With the band of the baseline named apart from the band that is searched, the narrow decode
+measures against the noise of the band named: the report an ordinary decode of that band
+gives the signal, and the same judgment of what is likely false. It is not WSJT-X's `xsnr`,
+which answers the same need with a cruder figure.
+
+| Switch | What it does |
+|---|---|
+| `DecodeRequest::<Ft8>::baseline_band(low_hz, high_hz)` | the baseline of the request's decoders (the single pass and the SIC passes) is fitted over this band in place of the decode band. Not set, the default: the decode band, as WSJT-X |
+| `decoder::Ft8Extras::baseline_band` | the same on a `Decoder`, beside a narrow `DecodeParams::band_hz` |

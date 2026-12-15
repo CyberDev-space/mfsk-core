@@ -300,6 +300,11 @@ pub struct Ft8Extras {
     /// (`DecodeRequest::<Ft8>::audio_end`). `None` (the default): `NP2`, as WSJT-X. Not
     /// for the sniper.
     pub audio_end: Option<usize>,
+    /// The band the noise baseline of the SNR is fitted over, Hz, in place of
+    /// [`DecodeParams::band_hz`], for a decode of a narrow band to report the SNR a decode
+    /// of the passband gives the signal (`DecodeRequest::<Ft8>::baseline_band`). `None`
+    /// (the default): the decode band, as WSJT-X. Not for the sniper.
+    pub baseline_band: Option<(f32, f32)>,
     /// WSJT-X's a7 list decoder (`ft8_a7.f90`), fed by the decoder's own
     /// decodes of period `n - 2`.
     pub a7: bool,
@@ -1047,6 +1052,9 @@ fn ft8_decode(
             }
             if let Some(end) = extras.audio_end {
                 req = req.audio_end(end);
+            }
+            if let Some((low, high)) = extras.baseline_band {
+                req = req.baseline_band(low, high);
             }
             req.wsjtx_low_depth = s.low_depth;
             req.given_candidates = given.map(|g| g.0);

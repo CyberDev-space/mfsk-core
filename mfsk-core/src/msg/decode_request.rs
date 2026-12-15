@@ -925,6 +925,10 @@ pub struct DecodeRequest<'a, P: FrameDecodable, Pol: MessagePolicy = DefaultPoli
     /// `DecodeRequest::<Ft8>::audio_end`; `None` by default.
     #[cfg_attr(not(feature = "ft8"), allow(dead_code))]
     pub(crate) audio_end: Option<usize>,
+    /// FT8 only: the band the SNR's noise baseline is fitted over, Hz, in place of the
+    /// decode band. Set by `DecodeRequest::<Ft8>::baseline_band`; `None` by default.
+    #[cfg_attr(not(feature = "ft8"), allow(dead_code))]
+    pub(crate) baseline_band: Option<(f32, f32)>,
     /// FT8 only: the budget of the a7 and a8 list decoders. Set by
     /// `DecodeRequest::<Ft8>::list_budget`; `None`, the default: they ask nothing.
     #[cfg_attr(not(feature = "ft8"), allow(dead_code))]
@@ -986,6 +990,7 @@ impl<'a, P: FrameDecodable> DecodeRequest<'a, P, DefaultPolicy> {
             eme_delay: false,
             grid_rr73: false,
             audio_end: None,
+            baseline_band: None,
             list_budget: None,
             given_candidates: None,
             on_result: None,
@@ -1309,6 +1314,7 @@ impl<'a, P: SupportsMessageFilter, Pol: MessagePolicy> DecodeRequest<'a, P, Pol>
             eme_delay: self.eme_delay,
             grid_rr73: self.grid_rr73,
             audio_end: self.audio_end,
+            baseline_band: self.baseline_band,
             list_budget: self.list_budget,
             given_candidates: self.given_candidates,
             on_result: self.on_result,

@@ -736,7 +736,8 @@ fn decode_frame_inner<Pol: MessagePolicy>(
     #[cfg(all(feature = "fft-rustfft", feature = "std"))]
     let sbase: alloc::vec::Vec<f32> = {
         let avg = crate::ft8::baseline::compute_baseline_spectrum(audio);
-        crate::ft8::baseline::fit_baseline_band(&avg, freq_min, freq_max)
+        let (low, high) = pass.baseline_of(freq_min, freq_max);
+        crate::ft8::baseline::fit_baseline_band(&avg, low, high)
     };
 
     // The SNR gate and `on_result`, shared by the plain and the
@@ -1039,7 +1040,8 @@ fn sic_inner_passes_with_cache<
         #[cfg(all(feature = "fft-rustfft", feature = "std"))]
         let sbase: alloc::vec::Vec<f32> = {
             let avg = crate::ft8::baseline::compute_baseline_spectrum(residual);
-            crate::ft8::baseline::fit_baseline_band(&avg, freq_min, freq_max)
+            let (low, high) = base_pass.baseline_of(freq_min, freq_max);
+            crate::ft8::baseline::fit_baseline_band(&avg, low, high)
         };
 
         let fft_cache = if ipass == 0
@@ -1910,6 +1912,28 @@ impl<'a, Pol: MessagePolicy> DecodeRequest<'a, Ft8, Pol> {
         self
     }
 
+    /// Fit the noise baseline the SNR is measured against over `low_hz..high_hz`, in place
+    /// of the band that is searched.
+    ///
+    /// `sbase` is fitted over the decode band (`get_spectrum_baseline(dd,nfa,nfb,sbase)`,
+    /// `sync8.f90:45`), and `xsnr2` is measured against it at the signal's frequency
+    /// (`ft8b.f90:479`). That is the passband's noise when the passband is searched. A
+    /// caller that searches a narrow band leaves the fit little but the signal it is looking
+    /// for: WSJT-X decodes a period again 20 Hz either side of the QSO frequency (`nagain`,
+    /// `ft8_decode.f90:165-169`), the baseline then sits at the signal's own level, and
+    /// `ft8b.f90:483-485` reports its other estimate, `xsnr`, in that case, which is not on
+    /// the scale of an ordinary decode's reports. With this band given, the narrow decode
+    /// has the baseline of the band named: the SNR an ordinary decode of that band gives the
+    /// signal, and its validity gate (`nsync <= 10` and under -25 dB, `:486`) judges by it.
+    ///
+    /// Taken by the request's own decoders (the single pass and the SIC passes); the sniper
+    /// and the block decoders fit over the band they search. Not set by default: the decode
+    /// band, as WSJT-X.
+    pub fn baseline_band(mut self, low_hz: f32, high_hz: f32) -> Self {
+        self.baseline_band = Some((low_hz, high_hz));
+        self
+    }
+
     /// A budget for the a7 and a8 list decoders: `check` is asked before each message of
     /// the a7 list and before a8, and once it says no nothing more of the lists is looked
     /// for and the outcome's report says a budget ran out ([`BudgetReport::exhausted`]).
@@ -2188,6 +2212,10 @@ fn base_pass_of<Pol: MessagePolicy>(req: &DecodeRequest<'_, Ft8, Pol>) -> PassCt
         .low_depth(req.wsjtx_low_depth)
         .contest(req.wsjtx_contest)
         .read_to(req.audio_end.map(crate::ft8::refine_fine::np2_of_audio))
+        .baseline_over(
+            req.baseline_band
+                .map(|(low, high)| (low.round() as i32, high.round() as i32)),
+        )
 }
 
 /// WSJT-X's EME-delay display shift (`ft8_decode.f90:234`,
