@@ -54,6 +54,9 @@ pub mod llr;
 #[cfg(any(feature = "fft-rustfft", feature = "fft-extern"))]
 pub(crate) mod pipeline;
 pub mod protocol;
+// A message looked for again as it was sent one cycle earlier: the test FT8's a7 list decoder
+// puts to it (the idea is JTDX's `ft8sd1.f90`). Off unless the caller gives its bounds.
+pub mod list_repeat;
 // The receiver's gain at the start of a period, for a caller to even out before it decodes
 // (JTDX's "AGCc", `agccft8.f90`). No decoder calls it.
 #[cfg(any(feature = "fft-rustfft", feature = "fft-extern"))]

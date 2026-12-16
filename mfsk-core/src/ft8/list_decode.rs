@@ -40,6 +40,11 @@
 //!   32373. That is how `genft8` packs message 3 in rc1 (`ft8_a7.f90:292`, `:401`;
 //!   `packjt77_grammar.f90:852-860`), and how the stations that run that code send it;
 //!   message 3 itself is the acknowledgment 32403 of WSJT-X 3.3, as [`pack77`] packs it.
+//! - With `list_repeat` (`DecodeRequest::<Ft8>::list_repeat`, not set by default) a7 first
+//!   tries the message of the cycle before as it is, and reads the list only where the audio
+//!   does not bear that message out ([`ListRepeat`]). It then keeps in its table the messages
+//!   `ft8_a7_save` skips (a `/`, a hashed call), for which it has no list. The idea is JTDX's
+//!   `ft8sd1` (`lib/ft8sd1.f90` of JTDX 2.2.159); the test is not.
 
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -53,6 +58,7 @@ use num_traits::Float;
 
 use crate::engine::dsp::gfsk::{GfskCfg, synth_complex_f32_into};
 use crate::engine::frame::{DecodeMethod, DecodeResult};
+use crate::engine::list_repeat::ListRepeat;
 use crate::engine::scalar::Cmplx;
 use crate::fec::ldpc::{append_crc14, ldpc_encode};
 use crate::ft8::Ft8;
@@ -67,6 +73,9 @@ use crate::msg::wsjt77::{
 pub const PASS_ID_A7: u8 = 30;
 /// Pass id of an a8 decode (`iaptype = 8` upstream).
 pub const PASS_ID_A8: u8 = 31;
+/// Pass id of a message of the cycle before that a7 found sent again as it was
+/// ([`ListRepeat`]; no pass of WSJT-X).
+pub const PASS_ID_A7_REPEAT: u8 = 32;
 
 /// `ft8_a7.f90`'s `MAXDEC`: at most this many decodes of one sequence are kept.
 const MAXDEC: usize = 200;
@@ -354,7 +363,10 @@ fn a8_message(i: usize, mycall: &str, hiscall: &str, hisgrid: &str) -> Option<[u
 /// the last word is one), as `ft8_a7_save` stores it, and where it was decoded.
 #[derive(Clone)]
 struct A7Entry {
-    msg0: String,
+    /// `None`: a message `ft8_a7_save` skips, in the table for [`ListRepeat`] alone.
+    msg0: Option<String>,
+    /// The message itself, which [`ListRepeat`] tries as it is.
+    message77: [u8; 77],
     freq_hz: f32,
     dt_sec: f32,
     /// `f0 = -98`: this station was already decoded in the current period near
@@ -396,8 +408,8 @@ fn a7_msg0(text: &str) -> Option<String> {
 }
 
 /// The table for this period: the previous cycle's decodes of this sequence, in
-/// their order, capped at [`MAXDEC`].
-fn build_table(previous: &[DecodeResult]) -> Vec<A7Entry> {
+/// their order, capped at [`MAXDEC`]. With `all`, the messages `ft8_a7_save` skips too.
+fn build_table(previous: &[DecodeResult], all: bool) -> Vec<A7Entry> {
     let mut table = Vec::new();
     for r in previous {
         if table.len() >= MAXDEC {
@@ -406,11 +418,13 @@ fn build_table(previous: &[DecodeResult]) -> Vec<A7Entry> {
         let Some(text) = unpack77(r.message77()) else {
             continue;
         };
-        let Some(msg0) = a7_msg0(&text) else {
+        let msg0 = a7_msg0(&text);
+        if msg0.is_none() && !all {
             continue;
-        };
+        }
         table.push(A7Entry {
             msg0,
+            message77: *r.message77(),
             freq_hz: r.freq_hz,
             dt_sec: r.dt_sec,
             done: false,
@@ -431,7 +445,11 @@ fn mark_done(table: &mut [A7Entry], text: &str, freq_hz: f32) {
     let needle = alloc::format!(" {w2}");
     for e in table.iter_mut().filter(|e| !e.done) {
         // Fortran `index(msg0, ' '//w2) >= 3`: found, and not at the very start.
-        if (freq_hz - e.freq_hz).abs() <= 3.0 && e.msg0.find(&needle).is_some_and(|p| p >= 2) {
+        if (freq_hz - e.freq_hz).abs() <= 3.0
+            && e.msg0
+                .as_deref()
+                .is_some_and(|msg0| msg0.find(&needle).is_some_and(|p| p >= 2))
+        {
             e.done = true;
         }
     }
@@ -448,14 +466,15 @@ struct A7Hit {
     snr_db: f32,
 }
 
-fn a7_decode(
-    input: &ListDecodeInput<'_>,
-    call_1: &str,
-    call_2: &str,
-    grid4: &str,
-    dt_sec: f32,
+/// What a7 reads where a station was heard one cycle earlier: the symbols at the peak the
+/// fine search finds near that place, and where the peak is.
+struct A7Look {
+    cs: [[Cmplx<f32>; 8]; 79],
     freq_hz: f32,
-) -> Option<A7Hit> {
+    dt_sec: f32,
+}
+
+fn a7_look(input: &ListDecodeInput<'_>, dt_sec: f32, freq_hz: f32) -> A7Look {
     let (audio, fft_cache) = (input.audio, input.fft_cache);
     // Peak up in time and frequency (`ft8_a7.f90:139-183`), the same 3-stage
     // search `ft8b.f90` uses, which `fine_refine_3stage` ports.
@@ -483,8 +502,42 @@ fn a7_decode(
     let cache = Some(fft_cache);
     fill_symbol_spectra_to(&mut cs, audio, freq, dt, SymMask::SyncOnly, cache, np2);
     fill_symbol_spectra_to(&mut cs, audio, freq, dt, SymMask::DataOnly, cache, np2);
+    A7Look {
+        cs,
+        freq_hz: freq,
+        dt_sec: dt,
+    }
+}
+
+/// The message of the cycle before, if the metrics `llrd` bear it out as sent again
+/// ([`ListRepeat`]): the message and how many of its codeword's bits they have wrong.
+fn a7_repeat(
+    bounds: ListRepeat,
+    llrd: &[f32; 174],
+    message77: &[u8; 77],
+) -> Option<([u8; 77], u32)> {
+    let cw = ldpc_encode(&append_crc14(message77));
+    if !bounds.accepts(&cw, llrd, 77) {
+        return None;
+    }
+    let hard = cw
+        .iter()
+        .zip(llrd.iter())
+        .filter(|&(&b, &l)| (l >= 0.0) != (b == 1))
+        .count() as u32;
+    Some((*message77, hard))
+}
+
+/// The best of the list of the pair `call_1 call_2` on the metrics `llr`, if it passes
+/// `ft8_a7d`'s tests: the message and its hard errors.
+fn a7_decode(
+    input: &ListDecodeInput<'_>,
+    llr: &crate::ft8::llr::LlrSet<f32>,
+    call_1: &str,
+    call_2: &str,
+    grid4: &str,
+) -> Option<([u8; 77], u32)> {
     // `ft8_a7d` builds bmeta..bmetd from `abs(cs)` (imetric 1) and scales by 2.83.
-    let llr = crate::ft8::llr::compute_llr_metric::<f32>(&cs, false);
     let variants: [&[f32; 174]; 4] = [&llr.llra, &llr.llrb, &llr.llrc, &llr.llrd];
 
     // One slot past the list: with `grid_rr73`, message 3 once more, RR73 as the grid
@@ -549,16 +602,20 @@ fn a7_decode(
         return None;
     }
     // (A best fit on a `QU1RK` stand-in never gets here: `unpack77` refuses it above.)
+    Some((m77, hard_errors))
+}
 
+/// The decode a7 reports for the message `m77` found at `look`.
+fn a7_hit(look: &A7Look, m77: [u8; 77], hard_errors: u32) -> Option<A7Hit> {
     let tones: [u8; 79] = crate::engine::tx::message_to_tones::<Ft8>(&m77)
         .try_into()
         .ok()?;
-    let snr_db = crate::ft8::llr::compute_snr_db(&cs, &tones).max(-25.0);
+    let snr_db = crate::ft8::llr::compute_snr_db(&look.cs, &tones).max(-25.0);
     Some(A7Hit {
         message77: m77,
-        freq_hz: freq,
+        freq_hz: look.freq_hz,
         // ft8_a7.f90: `xdt=(ibest-1)*dt2 - 0.5`, as ft8b.f90.
-        dt_sec: dt + crate::ft8::refine_fine::XDT_OFFSET_S,
+        dt_sec: look.dt_sec + crate::ft8::refine_fine::XDT_OFFSET_S,
         hard_errors,
         snr_db,
     })
@@ -833,6 +890,9 @@ pub(crate) struct ListDecodeInput<'a> {
     /// (`DecodeRequest::<Ft8>::list_budget`): asked before each message of the a7 list and
     /// before a8, and once it says no nothing more is looked for.
     pub keep_going: Option<crate::engine::frame::BudgetCheck<'a>>,
+    /// The bounds within which a7 takes the message of the cycle before as sent again
+    /// (`DecodeRequest::<Ft8>::list_repeat`); `None`: it only reads the list, as WSJT-X.
+    pub repeat: Option<ListRepeat>,
 }
 
 fn result_of(
@@ -851,7 +911,7 @@ fn result_of(
         sync_score: 0.0,
         pass,
         method: match pass {
-            PASS_ID_A7 => Some(DecodeMethod::ListA7),
+            PASS_ID_A7 | PASS_ID_A7_REPEAT => Some(DecodeMethod::ListA7),
             PASS_ID_A8 => Some(DecodeMethod::ListA8),
             _ => None,
         },
@@ -883,7 +943,7 @@ pub(crate) fn run(
     let mut try_a8 = true;
 
     if !input.previous.is_empty() {
-        let mut table = build_table(input.previous);
+        let mut table = build_table(input.previous, input.repeat.is_some());
         for r in results {
             if let Some(text) = unpack77(r.message77()) {
                 mark_done(&mut table, &text, r.freq_hz);
@@ -897,14 +957,33 @@ pub(crate) fn run(
                 return (out, true);
             }
             let e = table[k].clone();
-            let mut w = e.msg0.splitn(3, ' ');
-            let call_1 = w.next().unwrap_or("");
-            let call_2 = w.next().unwrap_or("");
-            let mut grid4 = w.next().unwrap_or("").get(..4).unwrap_or("").to_string();
-            if grid4 == "RR73" || grid4.contains('+') || grid4.contains('-') {
-                grid4.clear();
-            }
-            let Some(hit) = a7_decode(input, call_1, call_2, &grid4, e.dt_sec, e.freq_hz) else {
+            let look = a7_look(input, e.dt_sec, e.freq_hz);
+            // `ft8_a7d` reads all four metrics; the repeat alone needs the single symbols'.
+            let llr = match e.msg0 {
+                Some(_) => crate::ft8::llr::compute_llr_metric::<f32>(&look.cs, false),
+                None => crate::ft8::llr::compute_llr_fast_metric::<f32>(&look.cs, false),
+            };
+            // The message of the cycle before as it is, and where the audio does not bear it
+            // out, the list of what its pair could send now.
+            let repeated = input
+                .repeat
+                .and_then(|bounds| a7_repeat(bounds, &llr.llrd, &e.message77))
+                .map(|(m77, hard)| (m77, hard, PASS_ID_A7_REPEAT));
+            let found = repeated.or_else(|| {
+                let mut w = e.msg0.as_deref()?.splitn(3, ' ');
+                let call_1 = w.next().unwrap_or("");
+                let call_2 = w.next().unwrap_or("");
+                let mut grid4 = w.next().unwrap_or("").get(..4).unwrap_or("").to_string();
+                if grid4 == "RR73" || grid4.contains('+') || grid4.contains('-') {
+                    grid4.clear();
+                }
+                let (m77, hard) = a7_decode(input, &llr, call_1, call_2, &grid4)?;
+                Some((m77, hard, PASS_ID_A7))
+            });
+            let Some((m77, hard, pass)) = found else {
+                continue;
+            };
+            let Some(hit) = a7_hit(&look, m77, hard) else {
                 continue;
             };
             let text = unpack77(&hit.message77).unwrap_or_default();
@@ -923,7 +1002,7 @@ pub(crate) fn run(
                 hit.dt_sec,
                 hit.hard_errors,
                 hit.snr_db,
-                PASS_ID_A7,
+                pass,
             );
             // `ft8_decode.f90:278`.
             r.quality = Some(1.0);
@@ -998,6 +1077,76 @@ mod tests {
         );
         assert_eq!(a7_msg0("K1ABC/P W9XYZ -10"), None);
         assert_eq!(a7_msg0("<K1ABC> W9XYZ -10"), None);
+    }
+
+    /// The table holds what `ft8_a7_save` keeps, and with the repeat asked for the messages
+    /// it skips too, without a list: each with its own bits.
+    #[test]
+    fn the_table_keeps_what_a7_skips_for_the_repeat_alone() {
+        let options = Pack77Options::new();
+        let previous: Vec<DecodeResult> = ["K1ABC W9XYZ -10", "K1ABC/P W9XYZ -10", "CQ PJ4/K1ABC"]
+            .iter()
+            .enumerate()
+            .map(|(i, text)| {
+                let m77 = pack77_message(text, &options).expect("packs").bits;
+                result_of(&m77, 1000.0 + 100.0 * i as f32, 0.1, 0, -10.0, 0)
+            })
+            .collect();
+        let listed = build_table(&previous, false);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].msg0.as_deref(), Some("K1ABC W9XYZ"));
+        assert_eq!(&listed[0].message77, previous[0].message77());
+
+        let all = build_table(&previous, true);
+        let msg0: Vec<Option<&str>> = all.iter().map(|e| e.msg0.as_deref()).collect();
+        assert_eq!(msg0, [Some("K1ABC W9XYZ"), None, None]);
+        for (entry, decode) in all.iter().zip(&previous) {
+            assert_eq!(&entry.message77, decode.message77());
+            assert_eq!(entry.freq_hz, decode.freq_hz);
+        }
+    }
+
+    /// `a7_repeat` on metrics that say one message without a doubt: that message is taken,
+    /// with no bit wrong, and no other message of the pair is, however near its text. The
+    /// check bits of two messages that differ in a report by one are as far apart as those
+    /// of any two.
+    #[test]
+    fn the_repeat_takes_the_message_the_metrics_say_and_no_other() {
+        let bounds = ListRepeat {
+            check: 3.75,
+            message: 2.0,
+        };
+        let options = Pack77Options::new();
+        let bits = |text: &str| pack77_message(text, &options).expect("packs").bits;
+        let sent = bits("K1ABC W9XYZ -10");
+        let cw = ldpc_encode(&append_crc14(&sent));
+        let mut llrd = [0.0f32; 174];
+        for (l, &b) in llrd.iter_mut().zip(cw.iter()) {
+            *l = if b == 1 { 1.0 } else { -1.0 };
+        }
+        assert_eq!(a7_repeat(bounds, &llrd, &sent), Some((sent, 0)));
+        for other in [
+            "K1ABC W9XYZ -11",
+            "K1ABC W9XYZ -09",
+            "K1ABC W9XYZ R-10",
+            "K1ABC W9XYZ RRR",
+            "K1ABC W9XYZ RR73",
+            "K1ABC W9XYZ 73",
+            "K1ABC W9XYZ EN37",
+            "K1ABC W9XYZ",
+            "JA1ABC W9XYZ -10",
+            "CQ W9XYZ EN37",
+        ] {
+            let m77 = bits(other);
+            let far = ldpc_encode(&append_crc14(&m77))[77..]
+                .iter()
+                .zip(&cw[77..])
+                .filter(|(a, b)| a != b)
+                .count();
+            // 97 check bits: a figure of 3.75 lets at most 30 of them differ.
+            assert!(far > 30, "{other}: {far} check bits differ");
+            assert_eq!(a7_repeat(bounds, &llrd, &m77), None, "{other}");
+        }
     }
 
     /// Every standard-pair list message packs and unpacks to the text `ft8_a7d`

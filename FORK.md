@@ -368,3 +368,119 @@ messages over the whole of 20 m.
 | `engine::search_cells::SearchCells` | the choice of cells |
 
 The sniper and the block decoders search as WSJT-X whatever is set.
+
+### A message sent again, tried as it was (`list_repeat`)
+
+A station that was decoded one cycle earlier and is not decoded now has most often sent the
+same message again, and a7 is a poor judge of that. `ft8_a7d` builds the 206 messages the pair
+could send, takes the nearest to the signal and asks that the best of the other 205 lie 1.3
+times further (`ft8_a7.f90:372`). The nearest is always some message, so what is tested is how
+alone it stands, and a repeat a little under the noise fails that as a wrong guess does. And
+some messages have no list: `ft8_a7_save` keeps none with a `/` or a hashed callsign
+(`ft8_a7.f90:36`), and a directed CQ is stored as `CQ DX Call_2` (`:50-51`) and then read as
+the pair `CQ` and `DX` (`ft8_decode.f90:260-262`), whose messages nobody sends.
+
+JTDX has decoders for this case (`lib/ft8sd1.f90` and `lib/ft8sd.f90` of JTDX 2.2.159): the
+message of the cycle before is tried as it is, by counting how many of the strongest tones
+are its own against thresholds chosen by the kind of message. The idea is taken; the test is
+another one.
+
+**The test.** The codeword of the message is laid against the bit metrics of the signal a7
+finds at the entry's place, the 97 check bits (CRC and parity) apart from the 77 message
+bits. The code is linear and its generator dense: another message, be it the pair's next one
+with the report changed by one, has about half of the check bits different, so the check bits
+tell the message from every other one. The message bits, most of which the messages of one
+pair share, tell that the pair's signal is there at all. Each part gives a figure: the sum of
+its bits' metrics, each with the sign the codeword gives the bit, over the root of the sum of
+their squares. For a codeword that has nothing to do with the signal the figure is about a
+standard normal number whatever the metrics are, so a bound is a chance, the same for a
+strong signal and a weak one: a wrong message passes a check figure of 3.75 about once in ten
+thousand tries. The repeat is taken when both figures reach their bounds. It is tried before
+the list, and the list is read where it fails. With the bounds 3.75 and 2.0 of the tables
+below, 28 of the repeats taken are messages the list picks too, but with more wrong bits than
+a careful caller takes from the list; and in the 26 entries where the repeat passes while the
+list's nearest message is another one, no decode contradicts the repeat.
+
+**How false repeats are counted.** A recording that holds no signal cannot count them: the
+test is made only where the cycle before had a decode. So each entry is also tried with 48
+decoys, its own message with the 16 bits of its tail (the report or the square) replaced by
+random ones, and the share of an entry's decoys that pass, summed over the entries, is the
+number of false repeats to expect. Where the count can be checked it holds: with looser
+tests, the repeats that a decode of the same sender in that period contradicts were 35 where
+the decoys said 37.4, 111 for 120.7 and 6 for 6.2. Nearly all of what is to be expected is
+where the pair's own signal is there with another message: the message bits then agree by
+themselves, and the check figure alone stands in the way.
+
+Measured on off-air recordings of FT8, 362 consecutive periods of 20 m and 268 of 15 m,
+decoded by a caller that keeps one decoder over the periods and gives a7 its list
+(`a7_list`). In the decode that reads the list a7 looked at 7822 messages of the cycle
+before, 2245 of them with no list of their own (1921 with a hashed callsign, 103 with a `/`
+and 221 directed CQs); 5642 were messages the caller did not otherwise have in the period,
+1273 of them with no list. A new message is counted as borne out when WSJT-X 3.0.2 or JTDX
+2.2.159 has it in that period too, and as contradicted when any of the decoders has another
+message of its sender there.
+
+| The metrics the figures are taken on | New messages, at bounds that let 0.2 false repeats through |
+|---|---|
+| `llra`, single symbols | 208 |
+| `llrb`, pairs of symbols | 199 |
+| `llrc`, triples | 174 |
+| `llrd`, single symbols with each bit's difference over the larger of its two tones (`bmetd`, `ft8b.f90`) | 284 |
+| a pass in any of the four | 280 |
+
+`llrd` is bounded bit by bit, so the few symbols a fade or a neighbour makes strong do not
+outweigh the rest. On it:
+
+| Bounds: check, message | New messages | Borne out | Contradicted | False repeats to expect |
+|---|---|---|---|---|
+| 3.5, 2.0 | 273 | 127 | 0 | 0.27 |
+| 3.75, 2.0 | 247 | 112 | 0 | 0.12 |
+| 3.875, 2.0 | 235 | 108 | 0 | 0.06 |
+| 4.0, 2.0 | 213 | 99 | 0 | 0.04 |
+| 3.75, 1.0 | 277 | 126 | 1 | 0.19 |
+| 3.75, none | 309 | 142 | 1 | 0.42 |
+
+Of the 247 at 3.75 and 2.0, 118 are messages a7 has no list for: 79 with a hashed callsign,
+12 with a `/` and 27 directed CQs. Against decodes that owe nothing to the cycle before (JTDX
+with its hint decoders off, WSJT-X without its a7): 19 of the 247 are borne out and none
+contradicted, where of the 5395 the test refuses 38 are borne out and 795 contradicted. The
+message bound is what refuses the one contradicted repeat: its check bits fit, and the nine
+symbols after the first Costas array, the first callsign, do not.
+
+The test was also put to the other messages of the list (a report, `RRR`, `RR73`, `73`, the
+square), at 4.0 and 2.0: 16 new messages, 11 borne out and one contradicted. It is not made:
+the list's own test stays for them.
+
+**What a caller gets.** A caller that keeps one decoder over the periods, gives a7 its list
+and takes a repeat without the limit on wrong bits it puts on the list's other decodes was
+run on 806 periods of FT8 from six off-air series on four bands, decoded in pieces of a
+quarter of an hour: 27 543 different messages without `list_repeat` and 27 921 with the
+bounds 3.75 and 2.0, which is 378 more (1.4 %), and 470 more (1.8 %) in the decode it makes
+before its reply deadline. Of the 334 new messages in the two series the other decoders were
+run on, 144 are borne out and none is contradicted. In one of the 806 periods the repeat
+stands where the list read another message of the same station before. The list's pick there
+has 52 wrong bits and a check figure of 2.76, the message of the cycle before a check figure
+of 5.65; and that period decoded alone, with the two callsigns taken as known and nothing
+else (the a-priori pass a3, which finds the rest of the message itself), gives the message
+of the cycle before: the list's pick was a false decode, and the repeat took its place. The
+decode before the deadline takes as long as before: on 38 periods of a busy band 0.53 to
+0.61 s a period without and 0.54 to 0.61 s with. In the 2418 versions of those periods that
+hold no signal (each period reversed in time, mirrored in frequency around 1600 Hz, and
+both, put in the place of the period in its series, so that a7 comes to it with the real
+list of the cycle before) the caller has the same 56 false decodes with and without.
+
+One decode of those versions is not among the 56 and is not a false one. A period mirrored
+around 1600 Hz is not free of the signal of a station that stands at 1600 Hz: the image of a
+station at 1602 to 1652 Hz lies at 1548 to 1598 Hz, against the station's own place. The
+lower the tone the station sends, the nearer its image is to that place and the more of it
+leaks into the lowest tone looked for there, and the lower tones are the ones with more zeros
+in their bits, so the bit metrics lean towards the station's own message. Where such a
+station did send its message again, the repeat reads it from the image: one decode in the
+806 periods, 15 dB under the station's own signal, and gone with the axis of the mirror moved
+by 5, 10 or 50 Hz.
+
+| Switch | What it adds |
+|---|---|
+| `DecodeRequest::<Ft8>::list_repeat(bounds)` | a7 first tries each message of `previous_cycle` as it is and takes it when both figures reach `bounds`; it keeps in its table the messages `ft8_a7_save` skips (a `/`, a hashed callsign), for this alone. A decode found so has pass id `ft8::list_decode::PASS_ID_A7_REPEAT` (32), the method of an a7 decode, and its `hard_errors` counted on `llrd`. Not set by default: a7 reads the list alone |
+| `decoder::Ft8Extras::a7_repeat` | the same on a `Decoder` |
+| `engine::list_repeat::ListRepeat` | the two bounds |

@@ -331,6 +331,11 @@ pub struct Ft8Extras {
     /// decodes of that period's audio found. `Some` of an empty list looks for nothing.
     /// `None` (the default): the decoder's own, as [`a7`](Self::a7) says.
     pub a7_list: Option<Vec<DecodeResult>>,
+    /// The bounds within which a7 takes a message of the cycle before as sent again, tried
+    /// as it is before the list of what its pair could send now is read
+    /// (`DecodeRequest::<Ft8>::list_repeat`, [`ListRepeat`](crate::engine::list_repeat::ListRepeat)).
+    /// `None` (the default): a7 only reads the list, as WSJT-X.
+    pub a7_repeat: Option<crate::engine::list_repeat::ListRepeat>,
 }
 
 /// FT4's library options.
@@ -1057,6 +1062,9 @@ fn ft8_decode(
             .grid_rr73(extras.grid_rr73);
             if let Some(check) = slot.list_budget {
                 req = req.list_budget(check);
+            }
+            if let Some(bounds) = extras.a7_repeat {
+                req = req.list_repeat(bounds);
             }
             if let Some(end) = extras.audio_end {
                 req = req.audio_end(end);

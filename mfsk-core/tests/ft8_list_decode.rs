@@ -5,8 +5,9 @@
 use std::path::{Path, PathBuf};
 
 use mfsk_core::__internal::msg::decode_request::DecodeRequest;
+use mfsk_core::engine::list_repeat::ListRepeat;
 use mfsk_core::ft8::Ft8;
-use mfsk_core::ft8::list_decode::{PASS_ID_A7, PASS_ID_A8};
+use mfsk_core::ft8::list_decode::{PASS_ID_A7, PASS_ID_A7_REPEAT, PASS_ID_A8};
 use mfsk_core::msg::ap::ApHint;
 use mfsk_core::msg::wsjt77::unpack77;
 
@@ -180,6 +181,168 @@ fn a7_looks_in_the_list_the_caller_gives() {
     given.extras_mut().a7 = true;
     given.extras_mut().a7_list = Some(Vec::new());
     assert!(listed(given.decode(&SlotInput::i16(&cur).period(4))).is_empty());
+}
+
+/// The bounds the tests give `list_repeat`: a wrong message passes the check figure about
+/// once in ten thousand tries.
+const REPEAT: ListRepeat = ListRepeat {
+    check: 3.75,
+    message: 2.0,
+};
+
+/// `text` as `pack77_message` packs it: the shapes `pack77` does not take as well.
+fn bits_of(text: &str) -> [u8; 77] {
+    mfsk_core::msg::wsjt77::pack77_message(text, &mfsk_core::msg::wsjt77::Pack77Options::new())
+        .expect("packs")
+        .bits
+}
+
+/// `list_repeat`: a message sent again one cycle later, too weak for the ladder and for the
+/// list (whose best message is to lie 1.3 times nearer than the best of the other 205), is
+/// taken once a7 tries it as it is; and by the decoder, when `Ft8Extras::a7_repeat` asks.
+#[test]
+fn a7_takes_a_message_sent_again_where_the_list_does_not() {
+    use mfsk_core::decoder::{DecodeParams, Decoder, Depth, SlotInput};
+
+    let text = "K1ABC W9XYZ -10";
+    let prev_audio = slot(Some(text), -10.0, 1);
+    let prev = DecodeRequest::<Ft8>::new(&prev_audio, 100.0, 3000.0, 1.3, 50)
+        .decode()
+        .results;
+    assert_eq!(texts(&prev), [(0, text.to_string())]);
+
+    let cur = slot(Some(text), -24.0, 9);
+    let request = || DecodeRequest::<Ft8>::new(&cur, 100.0, 3000.0, 1.3, 50);
+    let plain = request().decode().results;
+    assert!(
+        plain.is_empty(),
+        "the ladder decodes it: {:?}",
+        texts(&plain)
+    );
+    let listed = request().previous_cycle(&prev).decode().results;
+    assert!(
+        listed.is_empty(),
+        "the list finds it, so this does not test the repeat: {:?}",
+        texts(&listed)
+    );
+    let again = request()
+        .previous_cycle(&prev)
+        .list_repeat(REPEAT)
+        .decode()
+        .results;
+    assert_eq!(texts(&again), [(PASS_ID_A7_REPEAT, text.to_string())]);
+    let hit = &again[0];
+    assert_eq!(
+        hit.method,
+        Some(mfsk_core::engine::frame::DecodeMethod::ListA7)
+    );
+    assert!((hit.freq_hz - 1500.0).abs() < 2.0, "{}", hit.freq_hz);
+    // The bounds are the caller's: a check figure nothing reaches finds nothing.
+    let strict = ListRepeat {
+        check: 20.0,
+        message: 2.0,
+    };
+    let none = request()
+        .previous_cycle(&prev)
+        .list_repeat(strict)
+        .decode()
+        .results;
+    assert!(none.is_empty(), "{:?}", texts(&none));
+
+    // The decoder: off unless its extras ask.
+    let params = || DecodeParams::for_band((100.0, 3000.0)).depth(Depth::Normal);
+    let mut decoder = Decoder::<Ft8>::new(params());
+    decoder.extras_mut().a7_list = Some(prev);
+    assert!(decoder.decode(&SlotInput::i16(&cur)).rows.is_empty());
+    decoder.extras_mut().a7_repeat = Some(REPEAT);
+    let rows = decoder.decode(&SlotInput::i16(&cur)).rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].native.pass, PASS_ID_A7_REPEAT);
+    assert_eq!(rows[0].decoded.text, text);
+}
+
+/// `list_repeat`: a directed CQ, which a7 reads as the pair `CQ` and `DX`, and the messages
+/// `ft8_a7_save` leaves out of the table (a call with a `/`, a hashed call) have no list that
+/// holds them, and a7 without the repeat never finds them. With it they are tried as they
+/// are, with the bits they were decoded with.
+#[test]
+fn a7_tries_again_a_message_it_has_no_list_for() {
+    for text in [
+        "CQ DX W9XYZ EN37",
+        "K1ABC/P W9XYZ -10",
+        "<PJ4/K1ABC> W9XYZ -10",
+        "CQ PJ4/K1ABC",
+    ] {
+        let m77 = bits_of(text);
+        let prev_audio = slot_bits(Some(&m77), -10.0, 1);
+        let prev = DecodeRequest::<Ft8>::new(&prev_audio, 100.0, 3000.0, 1.3, 50)
+            .decode()
+            .results;
+        assert_eq!(prev.len(), 1, "{text}: {:?}", texts(&prev));
+        assert_eq!(prev[0].message77(), &m77, "{text}");
+
+        let cur = slot_bits(Some(&m77), -23.0, 2);
+        let listed = DecodeRequest::<Ft8>::new(&cur, 100.0, 3000.0, 1.3, 50)
+            .previous_cycle(&prev)
+            .decode()
+            .results;
+        assert!(listed.is_empty(), "{text}: {:?}", texts(&listed));
+        let again = DecodeRequest::<Ft8>::new(&cur, 100.0, 3000.0, 1.3, 50)
+            .previous_cycle(&prev)
+            .list_repeat(REPEAT)
+            .decode()
+            .results;
+        assert_eq!(again.len(), 1, "{text}: {:?}", texts(&again));
+        assert_eq!(again[0].pass, PASS_ID_A7_REPEAT, "{text}");
+        assert_eq!(again[0].message77(), &m77, "{text}");
+    }
+}
+
+/// `list_repeat` takes no other message for the one sent before. With the pair's next
+/// message on the air, or its report changed by one, or another station answering the same
+/// one, each too weak for the ladder, a7 tries the message of the cycle before on that
+/// signal and refuses it; what it then reports, if anything, is what its list finds, as
+/// without the repeat. Noise alone gives nothing.
+#[test]
+fn a7_takes_no_other_message_for_the_one_sent_before() {
+    let before = "K1ABC W9XYZ -10";
+    let prev_audio = slot(Some(before), -10.0, 1);
+    let prev = DecodeRequest::<Ft8>::new(&prev_audio, 100.0, 3000.0, 1.3, 50)
+        .decode()
+        .results;
+    let again = |audio: &[i16]| {
+        texts(
+            &DecodeRequest::<Ft8>::new(audio, 100.0, 3000.0, 1.3, 50)
+                .previous_cycle(&prev)
+                .list_repeat(REPEAT)
+                .decode()
+                .results,
+        )
+    };
+    // The slots the ladder did not decode: there the repeat was tried, on another message.
+    let mut tried = 0;
+    for other in [
+        "K1ABC W9XYZ -11",
+        "K1ABC W9XYZ RR73",
+        "K1ABC W9XYZ R-10",
+        "JA1ABC W9XYZ -10",
+    ] {
+        for seed in 2..10 {
+            let got = again(&slot(Some(other), -24.0, seed));
+            assert!(
+                got.iter()
+                    .all(|(pass, text)| *pass != PASS_ID_A7_REPEAT && text == other),
+                "{other}, seed {seed}: {got:?}"
+            );
+            tried += usize::from(got.iter().all(|(pass, _)| *pass == PASS_ID_A7));
+        }
+    }
+    println!("the repeat tried on another message: {tried} of 32 slots");
+    assert!(tried >= 24, "{tried}");
+    for seed in 10..14 {
+        let got = again(&slot(None, 0.0, seed));
+        assert!(got.is_empty(), "noise, seed {seed}: {got:?}");
+    }
 }
 
 /// `SlotInput::list_budget`: the budget of the list decoders. Given none they ask nothing and

@@ -1842,6 +1842,7 @@ fn list_decode_tail<Pol: MessagePolicy>(
         grid_rr73: req.grid_rr73,
         np2: req.audio_end.map(crate::ft8::refine_fine::np2_of_audio),
         keep_going: req.list_budget,
+        repeat: req.list_repeat,
     };
     let (new, stopped) = crate::ft8::list_decode::run(&input, results, |r| {
         if let Some(cb) = req.on_result {
@@ -1965,6 +1966,30 @@ impl<'a, Pol: MessagePolicy> DecodeRequest<'a, Ft8, Pol> {
     /// seldom do.
     pub fn list_budget(mut self, check: crate::engine::frame::BudgetCheck<'a>) -> Self {
         self.list_budget = Some(check);
+        self
+    }
+
+    /// The a7 list decoder ([`Self::previous_cycle`]) first tries each message of the cycle
+    /// before as it is, and takes it as sent again when the audio at its place bears it out
+    /// within `bounds` ([`ListRepeat`](crate::engine::list_repeat::ListRepeat): the figure of
+    /// the codeword's check bits and that of its message bits, on the metric `llrd`). Only
+    /// where it does not is the list of what the pair could send now read, as without this.
+    ///
+    /// A station decoded one cycle earlier and not decoded now has most often sent the same
+    /// message again, and the list is a poor judge of that: it asks its best message to lie
+    /// 1.3 times nearer than the best of the other 205, whichever they are. With the bounds
+    /// set, the messages `ft8_a7_save` leaves out of the table (a `/`, a hashed call), for
+    /// which there is no list, are tried in this way too; so is a directed CQ, which the
+    /// table holds and a7 reads as the pair `CQ` and `DX`. The idea is JTDX's `ft8sd1`
+    /// (`lib/ft8sd1.f90` of JTDX 2.2.159); the test is this crate's, see
+    /// [`crate::engine::list_repeat`].
+    ///
+    /// A decode found so carries pass id
+    /// [`PASS_ID_A7_REPEAT`](crate::ft8::list_decode::PASS_ID_A7_REPEAT) and the method of an
+    /// a7 decode, and its `hard_errors` are counted on `llrd`. Not set by default: a7 only
+    /// reads the list, as WSJT-X.
+    pub fn list_repeat(mut self, bounds: crate::engine::list_repeat::ListRepeat) -> Self {
+        self.list_repeat = Some(bounds);
         self
     }
 }

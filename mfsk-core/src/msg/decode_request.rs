@@ -941,6 +941,11 @@ pub struct DecodeRequest<'a, P: FrameDecodable, Pol: MessagePolicy = DefaultPoli
     /// `DecodeRequest::<Ft8>::list_budget`; `None`, the default: they ask nothing.
     #[cfg_attr(not(feature = "ft8"), allow(dead_code))]
     pub(crate) list_budget: Option<BudgetCheck<'a>>,
+    /// FT8 only: the bounds within which the a7 list decoder takes the message of the cycle
+    /// before as sent again. Set by `DecodeRequest::<Ft8>::list_repeat`; `None`, the default:
+    /// it only reads the list, as WSJT-X.
+    #[cfg_attr(not(feature = "ft8"), allow(dead_code))]
+    pub(crate) list_repeat: Option<crate::engine::list_repeat::ListRepeat>,
     /// FT8 only: the caller's candidates (`Decoder::<Ft8>::decode_candidates`) in place of the coarse search's, in the single pass and in every round of a flat SIC. `None`: the search.
     #[cfg_attr(not(feature = "ft8"), allow(dead_code))]
     pub(crate) given_candidates: Option<&'a [crate::engine::sync::SyncCandidate]>,
@@ -1002,6 +1007,7 @@ impl<'a, P: FrameDecodable> DecodeRequest<'a, P, DefaultPolicy> {
             search_cells: crate::engine::search_cells::SearchCells::Power,
             search_cq: false,
             list_budget: None,
+            list_repeat: None,
             given_candidates: None,
             on_result: None,
             budget: None,
@@ -1328,6 +1334,7 @@ impl<'a, P: SupportsMessageFilter, Pol: MessagePolicy> DecodeRequest<'a, P, Pol>
             search_cells: self.search_cells,
             search_cq: self.search_cq,
             list_budget: self.list_budget,
+            list_repeat: self.list_repeat,
             given_candidates: self.given_candidates,
             on_result: self.on_result,
             budget: self.budget,
