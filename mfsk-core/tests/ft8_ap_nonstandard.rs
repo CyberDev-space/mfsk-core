@@ -79,8 +79,8 @@ fn pass_of(results: &[DecodeResult], sent: &str) -> Option<u8> {
         .map(|r| r.pass)
 }
 
-/// The operator waits for `dx`, its square known, and looks for it across the band, as
-/// `fts-decode` tells the decoder; `on` is the switch.
+/// The operator waits for `dx`, its square known, and looks for it across the band; `on` is the
+/// switch.
 fn hint(dx: &str, on: bool) -> ApHint {
     ApHint::new()
         .with_call1(MY)
