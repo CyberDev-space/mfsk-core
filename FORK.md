@@ -484,3 +484,115 @@ by 5, 10 or 50 Hz.
 | `DecodeRequest::<Ft8>::list_repeat(bounds)` | a7 first tries each message of `previous_cycle` as it is and takes it when both figures reach `bounds`; it keeps in its table the messages `ft8_a7_save` skips (a `/`, a hashed callsign), for this alone. A decode found so has pass id `ft8::list_decode::PASS_ID_A7_REPEAT` (32), the method of an a7 decode, and its `hard_errors` counted on `llrd`. Not set by default: a7 reads the list alone |
 | `decoder::Ft8Extras::a7_repeat` | the same on a `Decoder` |
 | `engine::list_repeat::ListRepeat` | the two bounds |
+
+### The search for the DX call (`dx_search`)
+
+JTDX keeps looking for the station in DX Call while the operator is not in a QSO with it: DX
+Call is filled, "Enable Tx" is off, and the station is not the one last logged
+(`lenabledxcsearch`, `mainwindow.cpp:3409` of JTDX 2.2.159). Every row of its `naptypes` ends
+with three hypotheses for it (`lib/ft8_mod1.f90:33-60`): `iaptype` 31, `CQ DxCall` with the
+DX's grid when it is known (all 77 bits, `ft8b.f90:1076-1085`), tried across the band
+(`lwidedxcsearch`, on by default), and 36 and 35, `??? DxCall RR73` and `??? DxCall 73`
+(`apmask(30:77)`, `:1086-1097`), which it tries only near the QSO frequency once the operator's
+own QSO is at its end (`lqsorr73`, `lqso73`, `:585-613`). Before 31 it asks the candidate's
+tones whether they look like the DX call: four of the ten symbols of the call have to carry
+their strongest tone where the call puts it (`ldxcsig`, `:626-635`).
+
+Here the three go across the band together: the end of the DX's QSO with another station tells
+a station that waits for it, as WSJT-Z's Pounce does, that it may call now, and the reply
+deadline is what decides whether that call goes out in the next period. Before a pass of the
+search is tried on a candidate, its tones are asked the same question as in JTDX, of every data
+symbol the pass locks entirely: two in five have to agree. A signal that carries another
+message has each of those tones right one time in eight. Without that test, the search for the
+end of a QSO made the callsign it leaves to the signal up from the noise: `BP9UQT K0QQQ 73` and
+`KS6UQS K0QQQ RR73`, four false decodes in 134 periods that hold no signal, where the decoder
+has five without the search. The test is made before the `CQ` with all 77 bits locked too:
+without it, a period mirrored in frequency gave `CQ K0QQQ FN42` at -9 dB, and a station that
+waits for that call would have called it, where the search found one `CQ` more of 19 on 15 m.
+
+The grid of the `CQ` is a field of its own, `dx_grid`: the hint's `grid`, given with both calls
+and a `freq_hint`, also makes FT8 look at the QSO frequency for the DX's messages (a8) at the
+end of the decode, which a caller with a reply deadline makes apart.
+
+Measured on 806 periods of FT8 from six off-air series on four bands, in pieces of a quarter of
+an hour, each decoded in order by one decoder as a station decodes them: before the reply
+deadline, then deeper. For each CQ, and each RR73 or 73 to another station, that only the
+deeper decode found, the period was decoded again before the deadline by three new decoders,
+the QSO frequency on the message and the operator not transmitting, where `pack28` takes the
+sender's callsign (the others are in the next section). The first was told nothing; the second
+had the sender as `call2` (with the grid heard from it before, if any) and looked at the QSO
+frequency afterwards (a8); the third had the same and searched.
+
+| | Only the deeper decode | Told nothing | `call2`, and the look after it | The search, and the look after it |
+|---|---|---|---|---|
+| `CQ` | 219 | 2 | 2 + 38 | 72 + 15 |
+| The end of a QSO with another station | 90 | 0 | 0 | 34 |
+
+The search finds before the deadline what the deeper decode would find after it: it found no
+message the whole decode of the period does not have. On the same periods reversed in time,
+mirrored in frequency and both, which hold no signal, a decoder that waits for a station not on
+the air (`K0QQQ`, `FN42`), the operator listening, has the same false decodes with the search
+as without: 47 before the deadline and 56 in all, the same ones. On the periods themselves no
+message of that station is found with it or without. On the busiest of the series, 38 periods
+of a crowded 20 m, the decode before the deadline of a station that waits for the DX call takes
+0.54 s a period on average with the search and without it, and its slowest period 0.70 s
+against 0.68 s, the two measured in turn on the same free machine.
+
+| Switch | What it adds |
+|---|---|
+| `msg::ap::ApHint::dx_search` | pass 7, `CQ DxCall`, with `dx_grid` when it is given, and passes 24 and 26, `??? DxCall RR73` and `??? DxCall 73` (25 after 24 with `grid_rr73`), on every candidate the ladder reaches whose tones agree. A find has the method of an a-priori decode of its pass. Not set by default |
+| `msg::ap::ApHint::dx_grid` | the DX's square for that `CQ` alone |
+| `msg::ap::ApPassMask` | 32 pass ids in place of 16, so that 24 to 26 can be allowed |
+
+### A DX call that is not a standard one (`nonstandard`)
+
+A hint's `call2` is locked through `pack28`, which takes a standard callsign and nothing else:
+a DX call with `/P` after it, a compound one (`PJ4/K1ABC`, `K1ABC/QRP`) or a special event's of
+seven characters or more (`EM35UARL`) is not locked at all, and WSJT-X 3.2 takes no callsign as
+known for such a station either (`ft8apset` returns when `MyCall HisCall RRR` does not pack as
+type 1). JTDX has a row of `naptypes` for it (`ndxnsaptypes`, `lib/ft8_mod1.f90:54-60` of JTDX
+2.2.159) and locks each message as WSJT-X sends it (`lib/ft8b.f90:1100-1202`): the report of
+type 1 with the DX call as a hash, `MyCall <DxCall> ???` (`iaptype` 11, the 58 bits of the two
+callsigns and the message type), and type 4 for `<MyCall> DxCall RRR`, `RR73` and `73` (12 to
+14, all 77 bits), and for the search for the DX call, `CQ DxCall` (31, all 77) and `??? DxCall
+RR73` and `73` (36 and 35, the bits after the 12-bit hash of the station nobody named).
+
+Here the hypothesis is written as WSJT-X writes it, packed by the crate's own `pack77`, and the
+fields of it that are known are locked; a callsign it leaves to the signal is written as
+another one, whose bits stay unlocked. A callsign with `/P` is locked in the field of a
+standard one, its flag set (type 2), with every hypothesis a standard callsign has, the grid
+code of `RR73` included. Any other is locked as type 4 sends it in full, which has no grid code
+of `RR73`. The 12 bits at the head of a type-4 `CQ` are the hash of the callsign itself: WSJT-X
+sets them to zero and `save_hash_call` puts the hash there right after (`packjt77.f90`, 3.0.0),
+and JTDX's `save_hash_txcall` does the same, so the `CQ` is locked whole, as JTDX locks it. A
+message with `/R` is dropped outside a contest, as WSJT-X drops it (`wsjtx_quirky`), so a DX
+call with `/R` gains nothing.
+
+The validator of an a-priori find asks that the callsigns locked come back out of the callsign
+fields. With no table of callsigns there, a hash reads `<...>`, so every type-4 find and every
+report with the DX call hashed would be refused. With the switch, a hash field stands for a
+callsign locked as a hash where every bit the hypothesis locked came back as it was locked. A
+decode can return a locked bit turned over, and then the field is another hash and the callsign
+beside it may be another callsign: before that condition was there, three such bits made
+`PJ4/K0QQQ` of `<K1JT> PJ4/K0QQQ RRR` (all 77 bits locked) into `U23DJRAMQ` in a period that
+held no signal, and the hash in the first field stood for the DX call.
+
+Measured as the search was (the section before), on the same 806 periods. Of the replies of a
+QSO that only the deeper decode found, 21 carry a callsign `pack28` does not take, as a hash or
+in full in type 4. Told that QSO, as the station the reply goes to, the decode before the
+deadline found one of them without the switch, a report it found with the receiving station's
+callsign alone, and four with it: two `73` and an `RR73` of type 4 more. A report from a
+callsign with `/P` was found as well. Of the `CQ`s and the ends of a QSO with another station
+from such callsigns that only the deeper decode found, 16 and 7, the search finds 4 and 2: two
+`CQ`s of a callsign that is not of the standard shape, two of a compound one, and two `73` of
+type 4. On the periods without a signal, a decoder that waits for `PJ4/K0QQQ` or `K0QQQ/P`,
+neither on the air, its R-report out, or that listens and searches for `PJ4/K0QQQ`, has the
+same false decodes as one that cannot take either callsign as known: 47 before the deadline and
+56 in all, the same ones. On the periods themselves, each decoded by new decoders told the
+same, none of them finds a message of either callsign. With `PJ4/K1ABC` in DX Call, the decode
+before the deadline of the busiest series takes at most 0.01 s a period more on average than
+without the switch, and its slowest period 0.02 s more.
+
+| Switch | What it adds |
+|---|---|
+| `msg::ap::ApHint::nonstandard` | a `call2` that `pack28` refuses is locked as WSJT-X sends it: in its field with the flag set (`/P`, `/R`), or in full in type 4 and as a hash in the report of type 1 (any other). The grid code of `RR73` (passes 13 and 25) is not tried for a callsign type 4 sends. A hash field stands for the callsign locked as a hash where every locked bit came back as it was locked. Not set by default |

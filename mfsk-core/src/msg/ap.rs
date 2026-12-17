@@ -11,11 +11,12 @@
 //! Type-1 messages use the same `call1 / call2 / grid-or-report / i3` field
 //! positions — so `ApHint` lives in the protocol-agnostic message layer.
 
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::wsjt77::{pack_grid4, pack28};
+use super::wsjt77::{Pack77Options, is_standard_callsign, pack_grid4, pack28, pack77_message};
 use crate::engine::MessageCodec;
 
 /// Marker trait for `MessageCodec`s whose information-bit layout matches the
@@ -49,6 +50,7 @@ impl WsjtApCompatible for super::Q65Message {}
 /// (5 `MyCall ??? ???`, 6 the hint as supplied, 7 `CQ DxCall`, 8 both calls,
 /// 9 / 10 / 11 both calls and `RRR` / `RR73` / `73`, 12 the blind `CQ`).
 /// Pass 13, `RR73` in its other code ([`ApHint::grid_rr73`]), runs where pass 10 may.
+/// Passes 24 to 26 belong to the search for the DX call ([`ApHint::dx_search`]).
 ///
 /// Upstream chooses its `iaptype`s from where the QSO stands
 /// (`naptypes(nQSOProgress, ...)`, `ft8b.f90:55-70`), so a hint can name
@@ -56,21 +58,21 @@ impl WsjtApCompatible for super::Q65Message {}
 /// default allows everything, which is what a hint without a mask always
 /// meant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ApPassMask(u16);
+pub struct ApPassMask(u32);
 
 impl ApPassMask {
     /// Every pass.
-    pub const ALL: ApPassMask = ApPassMask(u16::MAX);
+    pub const ALL: ApPassMask = ApPassMask(u32::MAX);
     /// No pass: AP off.
     pub const NONE: ApPassMask = ApPassMask(0);
 
     /// Only the passes in `ids`.
     pub fn only(ids: &[u8]) -> Self {
-        ApPassMask(ids.iter().fold(0u16, |m, &i| m | (1 << (i & 15))))
+        ApPassMask(ids.iter().fold(0u32, |m, &i| m | (1 << (i & 31))))
     }
 
     pub fn allows(self, pass_id: u8) -> bool {
-        self.0 & (1 << (pass_id & 15)) != 0
+        self.0 & (1 << (pass_id & 31)) != 0
     }
 }
 
@@ -126,6 +128,44 @@ pub struct ApHint {
     /// (pass 12) is not the hint's and is never looked past. FT8's ladder only: the generic
     /// pipeline (FT4, FST4) and the cells flow do not read it.
     pub look_past: Option<u32>,
+    /// Look for the DX call, `call2`, across the band, as JTDX does while the operator has
+    /// a DX call and is not in a QSO with it (`lenabledxcsearch`; `iaptype` 31, 36 and 35 of
+    /// `naptypes`, `lib/ft8_mod1.f90:33-60`, locked as `lib/ft8b.f90:1076-1097` locks them,
+    /// JTDX 2.2.159). Pass 7, `CQ DxCall` with [`dx_grid`](Self::dx_grid) when it is given
+    /// (all 77 bits; without it the 61 of the two calls and the message type), is then tried on
+    /// every candidate the ladder reaches, not only near the QSO frequency: JTDX's
+    /// "wideband" search, its default (`lwidedxcsearch`). After it come pass 24,
+    /// `??? DxCall RR73` (pass 25, the grid form of RR73, right after it with
+    /// [`grid_rr73`](Self::grid_rr73)), and pass 26, `??? DxCall 73`: the end of the DX's QSO
+    /// with another station, 48 bits each, anywhere as well. JTDX tries these two only near
+    /// the QSO frequency, at the end of the operator's own QSO (`lqsorr73`, `lqso73`,
+    /// `ft8b.f90:585-613`). Pass 7 runs with `call1` given too: it stands in for it with `CQ`.
+    ///
+    /// Before a pass of the search is tried on a candidate, its tones are asked whether they
+    /// look like what the pass takes as known, as JTDX asks them whether they look like the DX
+    /// call (`ldxcsig`, `ft8b.f90:626-635`): of the data symbols whose three bits the pass
+    /// locks, two in five have to carry their strongest tone where the pass puts it. A find is
+    /// then judged as any other of the hint's. A `call2` that is not a standard callsign takes
+    /// [`nonstandard`](Self::nonstandard). Default: off. FT8's ladder only.
+    pub dx_search: bool,
+    /// The DX's square, for the `CQ DxCall Grid` of the search for the DX call
+    /// ([`dx_search`](Self::dx_search)) and nothing else; [`grid`](Self::grid) when not
+    /// given. `grid` is the square of every hypothesis that names one, and with both calls
+    /// and a `freq_hint` it also makes FT8 look at the QSO frequency for the DX's messages
+    /// (a8) at the end of the decode.
+    pub dx_grid: Option<String>,
+    /// Take a `call2` that is not a standard callsign as WSJT-X sends it, as JTDX's a-priori
+    /// types for such a DX call do (`ndxnsaptypes`, `lib/ft8_mod1.f90:54-60`, and
+    /// `lib/ft8b.f90:1100-1202` of JTDX 2.2.159). A standard callsign with `/P` or `/R` after it
+    /// is locked in its field with the flag set, in types 1 and 2, as a standard `call2` is. Any
+    /// other, such as `PJ4/K1ABC` or a special event's `EM35UARL`, is locked as type 4 sends it
+    /// in full: `CQ PJ4/K1ABC`, all 77 bits, with the 12-bit hash of the callsign itself, which
+    /// WSJT-X and JTDX both send; `<call1> PJ4/K1ABC RRR`, `RR73` or `73`, the 12-bit hash of
+    /// `call1` left to the signal when `call1` is not given. In the report of type 1 it is sent
+    /// as a hash: `call1 <PJ4/K1ABC> ???` locks the 61 bits of the two callsigns and the type.
+    /// Type 4 has no grid code of `RR73` ([`grid_rr73`](Self::grid_rr73)). Without the switch
+    /// such a `call2` is not locked. Default: off.
+    pub nonstandard: bool,
 }
 
 impl ApHint {
@@ -170,6 +210,21 @@ impl ApHint {
         self.look_past = Some(most);
         self
     }
+    /// Set [`dx_search`](Self::dx_search).
+    pub fn with_dx_search(mut self, on: bool) -> Self {
+        self.dx_search = on;
+        self
+    }
+    /// Set [`dx_grid`](Self::dx_grid).
+    pub fn with_dx_grid(mut self, grid: &str) -> Self {
+        self.dx_grid = Some(grid.to_string());
+        self
+    }
+    /// Set [`nonstandard`](Self::nonstandard).
+    pub fn with_nonstandard(mut self, on: bool) -> Self {
+        self.nonstandard = on;
+        self
+    }
 
     /// AP off: a hint that allows no pass and locks nothing.
     pub fn off() -> Self {
@@ -201,6 +256,12 @@ impl ApHint {
     /// bit value (0 or 1). The FEC codec clamps its LLR at these positions
     /// to `±apmag` accordingly.
     pub fn build_bits(&self, n_codeword: usize) -> (Vec<u8>, Vec<u8>) {
+        if self.nonstandard
+            && let Some(call2) = self.call2.as_deref()
+            && pack28(call2).is_none()
+        {
+            return self.nonstandard_bits(call2, n_codeword);
+        }
         let mut mask = vec![0u8; n_codeword];
         let mut values = vec![0u8; n_codeword];
 
@@ -273,6 +334,68 @@ impl ApHint {
             values[76] = 1;
         }
 
+        (mask, values)
+    }
+
+    /// [`build_bits`](Self::build_bits) of a `call2` that is not a standard callsign
+    /// ([`nonstandard`](Self::nonstandard)): the hypothesis written as WSJT-X writes it, packed
+    /// as its packer packs it, and the fields of it that are known locked. A callsign the
+    /// hypothesis leaves to the signal is written as another, whose bits are not locked.
+    fn nonstandard_bits(&self, call2: &str, n_codeword: usize) -> (Vec<u8>, Vec<u8>) {
+        const ANY: &str = "K1ABC";
+        let mut mask = vec![0u8; n_codeword];
+        let mut values = vec![0u8; n_codeword];
+        let call1 = self.call1.as_deref().filter(|c| !c.is_empty());
+        let ending = self
+            .report
+            .as_deref()
+            .filter(|r| matches!(*r, "RRR" | "RR73" | "73"));
+        let grid = self.grid.as_deref().filter(|g| pack_grid4(g).is_some());
+        let grid_rr73 = ending.is_none() && grid == Some("RR73");
+        let mut known: Vec<core::ops::Range<usize>> = Vec::with_capacity(4);
+        // The message type is known whatever else is not.
+        known.push(74..77);
+        let text = if is_standard_callsign(call2) {
+            // `/R` or `/P`: the fields of type 1 or 2, as a standard `call2` has them.
+            known.push(29..58);
+            if call1.is_some() {
+                known.push(0..29);
+            }
+            let tail = ending.or(grid);
+            if tail.is_some() {
+                known.push(58..74);
+            }
+            format!("{} {call2} {}", call1.unwrap_or(ANY), tail.unwrap_or(""))
+        } else {
+            match (call1, ending) {
+                // `h12 c58 iflip nrpt icq`: the hash first is the callsign's own.
+                (Some("CQ"), _) => {
+                    known.push(0..74);
+                    format!("CQ {call2}")
+                }
+                (call1, Some(ending)) => {
+                    known.push(12..74);
+                    if call1.is_some() {
+                        known.push(0..12);
+                    }
+                    format!("<{}> {call2} {ending}", call1.unwrap_or(ANY))
+                }
+                // `c28 p1 c28 p1 R1 g15`: both callsigns, the exchange left to the signal.
+                (Some(call1), None) if !grid_rr73 => {
+                    known.push(0..58);
+                    format!("{call1} <{call2}>")
+                }
+                _ => return (mask, values),
+            }
+        };
+        let options = Pack77Options::new().grid_rr73(grid_rr73);
+        let Ok(packed) = pack77_message(text.trim_end(), &options) else {
+            return (mask, values);
+        };
+        for i in known.into_iter().flatten() {
+            mask[i] = 1;
+            values[i] = packed.bits[i];
+        }
         (mask, values)
     }
 

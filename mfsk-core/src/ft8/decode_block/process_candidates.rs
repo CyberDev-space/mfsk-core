@@ -2163,14 +2163,24 @@ fn lite_accepted(msg77: &[u8], pass: PassCtx) -> Option<Fields77Lite> {
 }
 
 /// Whether the hypothesis' locked callsigns come back out of the callsign fields (the AP validator).
+/// `as_locked`: [`ApHint::nonstandard`](crate::msg::ap::ApHint::nonstandard) is set, and every bit
+/// the hypothesis locked came back as it was locked.
 #[cfg(feature = "fft-rustfft")]
 fn holds_calls<'a, I: Iterator<Item = &'a str>>(
     calls: impl Fn() -> I,
     ap_cfg: &crate::msg::ap::ApHint,
+    as_locked: bool,
 ) -> bool {
+    // `ApHint::nonstandard` locks a callsign as the hash WSJT-X sends in its place
+    // (`<K1JT> PJ4/K1ABC RR73`, `K1JT <PJ4/K1ABC> -10`), and with no table of callsigns here that
+    // field reads `<...>`. It is the hash of that callsign when every bit locked came back as it
+    // was locked. A decode can return one of them turned over, and then the field is another
+    // hash, and the callsign in full beside it may be another callsign: three such bits made
+    // `PJ4/K0QQQ` of `<K1JT> PJ4/K0QQQ RRR` into `U23DJRAMQ` in a period that held no signal.
+    let hashed = |c: &str| as_locked && c.starts_with('<');
     let holds = |want: &Option<alloc::string::String>| match want {
         None => true,
-        Some(w) => calls().any(|c| c.eq_ignore_ascii_case(w)),
+        Some(w) => calls().any(|c| c.eq_ignore_ascii_case(w) || hashed(c)),
     };
     holds(&ap_cfg.call1) && holds(&ap_cfg.call2)
 }
@@ -2786,8 +2796,13 @@ pub(in crate::ft8) fn process_one_candidate_inner<Pol: MessagePolicy>(
             // .and. abs(f1-nftx).gt.napwid) cycle` -- MyCall and DxCall locked (58 bits or
             // all 77) is tried near the QSO frequency only; with no `freq_hint` there is
             // no QSO frequency, so never (#456, `ap_hypothesis_allowed`). This crate has no
-            // TX frequency (`nftx`) to add.
-            if !crate::engine::pipeline::ap_hypothesis_allowed(locked_bits, qso) {
+            // TX frequency (`nftx`) to add. The search for the DX call (`ApHint::dx_search`)
+            // runs across the band, as JTDX's "wideband" search does (`lwidedxcsearch`).
+            let anywhere = ap_cfg.dx_search && matches!(*pass_id, 7 | 24..=26);
+            if !anywhere && !crate::engine::pipeline::ap_hypothesis_allowed(locked_bits, qso) {
+                continue;
+            }
+            if anywhere && !dx_tones_agree(cs_scratch, &ap_mask_bits, &ap_values) {
                 continue;
             }
             // `validate` refuses from `max_errors` up.
@@ -2823,9 +2838,12 @@ pub(in crate::ft8) fn process_one_candidate_inner<Pol: MessagePolicy>(
                     if hard_errors >= max_errors {
                         return false;
                     }
+                    // For `holds_calls`: every bit the hypothesis locked came back as locked.
+                    let as_locked = ap_cfg.nonstandard
+                        && (0..77).all(|i| ap_mask_bits[i] == 0 || msg77[i] == ap_values[i]);
                     if !Pol::CAN_REJECT {
                         return lite_accepted(&msg77, pass)
-                            .is_some_and(|m| holds_calls(|| m.callsigns(), ap_cfg));
+                            .is_some_and(|m| holds_calls(|| m.callsigns(), ap_cfg, as_locked));
                     }
                     let Some(message) = unpack77_fields(&msg77, &CallsignHashTable::new()) else {
                         return false;
@@ -2838,7 +2856,7 @@ pub(in crate::ft8) fn process_one_candidate_inner<Pol: MessagePolicy>(
                     // *callsign fields*. This used to be a substring
                     // test over the whole rendered message, which a
                     // grid or an exchange could satisfy by accident.
-                    holds_calls(|| message.callsigns(), ap_cfg)
+                    holds_calls(|| message.callsigns(), ap_cfg, as_locked)
                 };
 
                 // AP + BP
@@ -3140,18 +3158,83 @@ fn ap_rung_cells<Pol: MessagePolicy>(
     None
 }
 
+/// Whether a candidate's tones look like what a hypothesis of the search for the DX call
+/// ([`ApHint::dx_search`]) takes as known, before the hypothesis is tried on it: of the data
+/// symbols whose three bits the hypothesis locks, at least two in five have their strongest tone
+/// where the hypothesis puts it. JTDX asks four of the ten symbols of the DX call before it tries
+/// `iaptype` 31 (`ldxcsig`, `lib/ft8b.f90:626-635`, JTDX 2.2.159), and counts the symbols of the
+/// end of a QSO before 35 and 36 (`lqso73`, `lqsorr73`, `:598-612`). A signal that carries
+/// another message has each of those tones right one time in eight.
+#[cfg(feature = "fft-rustfft")]
+fn dx_tones_agree(cs: &[[Cmplx<f32>; 8]; 79], mask: &[u8], values: &[u8]) -> bool {
+    let (mut locked, mut agree) = (0u32, 0u32);
+    for j in 0..58 {
+        let b = 3 * j;
+        if mask[b] == 0 || mask[b + 1] == 0 || mask[b + 2] == 0 {
+            continue;
+        }
+        let tone = super::super::params::GRAYMAP
+            [usize::from(4 * values[b] + 2 * values[b + 1] + values[b + 2])];
+        // Data symbols 0 to 28 follow the first Costas array, 29 to 57 the second.
+        let row = &cs[if j < 29 { 7 + j } else { 14 + j }];
+        let strongest = (1..8).fold(0, |best, t| {
+            if row[t].norm_sqr() > row[best].norm_sqr() {
+                t
+            } else {
+                best
+            }
+        });
+        locked += 1;
+        agree += u32::from(strongest == tone);
+    }
+    locked > 0 && 5 * agree >= 2 * locked
+}
+
 /// How an FT8 ladder row with this pass id was decoded: the ids the ladder above assigns, which
 /// do not collide inside FT8 (FT4 and FST4 reuse some for other things and set their own method).
 /// 0..=4 are BP on `llra`, `llrd`, `llrb`, `llrc` and `llre`; 5..=13 the a-priori passes (5 is
 /// the call alone, 6..=11 and 13 `msg::pipeline_ap::ap_passes`, 12 the blind CQ); 14..=23 the OSD
-/// staircase (`osd_strategy::PASS_ID_OSD_ZSAVE1_A` + variant, `..ZSAVE2_A` + variant). The list
-/// decoders (30, 31) build their rows in `list_decode`. Anything else is `None`.
+/// staircase (`osd_strategy::PASS_ID_OSD_ZSAVE1_A` + variant, `..ZSAVE2_A` + variant); 24..=26
+/// the search for the DX call (`ApHint::dx_search`). The list decoders (30, 31) build their rows
+/// in `list_decode`. Anything else is `None`.
 fn method_of_pass(pass: u8) -> Option<DecodeMethod> {
     match pass {
         0..=4 => Some(DecodeMethod::Bp),
-        5..=13 => Some(DecodeMethod::ap_from_pass(pass)),
+        5..=13 | 24..=26 => Some(DecodeMethod::ap_from_pass(pass)),
         14..=23 => Some(DecodeMethod::Osd),
         _ => None,
+    }
+}
+
+/// `ApHint::nonstandard`: a hash field stands for the callsign the hypothesis locked as a hash
+/// only where every locked bit came back as it was locked.
+#[cfg(all(test, feature = "fft-rustfft"))]
+mod holds_calls_tests {
+    use super::holds_calls;
+    use crate::msg::ap::ApHint;
+
+    fn fields(
+        f: &'static [&'static str],
+    ) -> impl Fn() -> core::iter::Copied<core::slice::Iter<'static, &'static str>> {
+        move || f.iter().copied()
+    }
+
+    #[test]
+    fn a_hash_stands_for_a_callsign_only_as_it_was_locked() {
+        let hint = ApHint::new()
+            .with_call1("K1JT")
+            .with_call2("PJ4/W9XYZ")
+            .with_nonstandard(true);
+        // `<K1JT> PJ4/W9XYZ RRR` and `K1JT <PJ4/W9XYZ> -10`, unpacked with no table of callsigns.
+        assert!(holds_calls(fields(&["<...>", "PJ4/W9XYZ"]), &hint, true));
+        assert!(holds_calls(fields(&["K1JT", "<...>"]), &hint, true));
+        // A locked bit turned over: the hash is another one, and so may the callsign be.
+        assert!(!holds_calls(fields(&["<...>", "PJ4/W9XYZ"]), &hint, false));
+        assert!(!holds_calls(fields(&["K1JT", "<...>"]), &hint, false));
+        assert!(!holds_calls(fields(&["<...>", "U23DJRAMQ"]), &hint, false));
+        // Callsigns in full are judged as before.
+        assert!(holds_calls(fields(&["K1JT", "PJ4/W9XYZ"]), &hint, false));
+        assert!(!holds_calls(fields(&["K1JT", "PJ4/W9XYQ"]), &hint, false));
     }
 }
 
