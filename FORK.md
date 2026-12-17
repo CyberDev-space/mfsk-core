@@ -759,3 +759,56 @@ and two rounds each.
 | `decoder::Ft4Extras::second_peak` | when the decode at the winner of a candidate's Δt search gives nothing, decode at the runner-up of its coarse sweep too, refined, by belief propagation alone, where both reach WSJT-X's least sync score. `false` by default |
 | `msg::DecodeRequest::<Ft4>::second_peak` | the same, for a caller of the request API |
 | `engine::sync2d::ft4_sync_search_runner_up`, `ft4_refine_runner_up` | the Δt search with the runner-up of its coarse sweep (`Ft4RunnerUp`), and the fine pass around it |
+
+### A wider window for the coarse search (`sync_lag`)
+
+`sync8.f90` looks for a signal's start up to 2.5 s either side of where it should be, 0.5 s
+into the period (`JZ=62` steps of 40 ms: from -2.5 s to +2.46 s), and so does the crate
+(`SYNC_LAG_S_DEFAULT`, or `MFSK_SYNC_LAG_S` for the whole process). The fine sync reaches some
+70 ms past that, and no further: a station whose clock is late by more than 2.5 s is not found
+at all. JTDX slides its window of the same width with the average DT of the band
+(`ft8_decode.f90:162-165`, `jzb=-62+avexdt*25`, `jzt=62+avexdt*25`) and keeps a candidate from
+-2.0 s to +3.0 s (`sync8.f90:189-193`), so it finds those stations and loses any that is early
+by more than 2.0 s. On three hours of 40 m heard by both on one receiver, JTDX logged 24
+decodes at DT +2.5 to +2.8 s and none earlier than -2.0 s; WSJT-X two at +2.5 s and none later,
+and 16 earlier than -2.0 s, down to -2.6 s.
+
+**What is done.** `Ft8Extras::sync_lag`, or `DecodeRequest::<Ft8>::sync_lag`: the window of
+the coarse search of the request's own decoders, `±` the seconds given, in place of the
+crate's; with or without the symbols of a `CQ` (`search_cq`). One window either side rather
+than JTDX's sliding one, so that neither side is lost. The primary channel keeps its `±MLAG`
+whatever the window; the secondary channel and its noise floor see the whole of it. The sniper
+and the block decoders search as WSJT-X.
+
+**What a caller gets.** Measured on off-air recordings of FT8 cut into quarter hours, each
+quarter decoded by a caller that keeps one decoder over its consecutive periods, as for JTDX's
+coarse search above (unique messages, of every pass together):
+
+| Recordings | ±2.5 s | ±3.0 s |
+|---|---|---|
+| 20 m, 362 periods | 17 076 | 17 126 |
+| 15 m, 268 | 3800 | 3808 |
+| 40 m, 38 | 1801 | 1809 |
+| 80 m, 32 | 570 | 571 |
+| 40 m, another day, 68 | 3652 | 3656 |
+| 20 m of another receiver, 38 | 1163 | 1201 |
+| all | 28 062 | 28 171 |
+
+128 messages are new and 19 are no longer found. 89 of the new ones are at DT +2.5 to +2.9 s,
+none earlier than -2.5 s, and they are not weak: -14 dB at the median, 78 of them in the first
+decode of their period, from 28 senders. The other 39, and the 19, are weak decodes (-17 and
+-19 dB at the median) the candidates of the wider secondary channel move about; three of the 19
+are a message whose hash a `CQ` lost in the same way had resolved. False decodes, counted by the
+same caller on 2418 versions of the recordings that hold no signal: 56 at ±2.5 s, 55 at ±3.0 s.
+
+**Time.** On the 38 periods of the other receiver's 20 m, the first decode of a period took the
+same caller 0.49 to 0.54 s on average at ±2.5 s and 0.50 to 0.55 s at ±3.0 s, and its slowest
+period 0.60 to 0.69 s either way; the whole decode of a period, 1.25 to 1.47 s and 1.32 to
+1.54 s: the two measured in turn on the same free machine, in four states of a QSO and two
+rounds each.
+
+| Switch | What it adds |
+|---|---|
+| `decoder::Ft8Extras::sync_lag` | the coarse search's window, `±` the seconds given, in place of the crate's ±2.5 s. `None` by default |
+| `msg::DecodeRequest::<Ft8>::sync_lag` | the same, for a caller of the request API |
+| `ft8::decode_block::coarse_sync_lag_dt_within` | `coarse_sync_lag_dt` over a window the caller gives |

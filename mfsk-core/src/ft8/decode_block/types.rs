@@ -402,6 +402,10 @@ pub(in crate::ft8) struct PassCtx {
     /// Whether the coarse search counts the symbols of a `CQ` beside the Costas arrays
     /// (`DecodeRequest::<Ft8>::search_cq`). Off everywhere else, as `sync8.f90`.
     pub search_cq: bool,
+    /// The coarse search's window of lag, `±` this many milliseconds, when the caller gave one
+    /// (`DecodeRequest::<Ft8>::sync_lag`). `None` everywhere else: the crate's, WSJT-X's ±2.5 s
+    /// (`sync8.f90`'s `JZ=62`). Milliseconds, for the context to stay `Eq`.
+    pub sync_lag_ms: Option<u32>,
     /// Whether the AP passes may run. `ft8_decode.f90` sets `npasses=5`
     /// (blind passes only) while `nzhsym < 50`, i.e. in the early
     /// checkpoint; the final one and everything without a checkpoint
@@ -489,6 +493,7 @@ impl PassCtx {
         baseline_band: None,
         search_cells: crate::engine::search_cells::SearchCells::Power,
         search_cq: false,
+        sync_lag_ms: None,
         ap: true,
         skip_d: false,
         osd_seeds: OsdSeeds::Faithful,
@@ -608,6 +613,19 @@ impl PassCtx {
             search_cq,
             ..self
         }
+    }
+
+    /// This context with the coarse search's window of lag ([`sync_lag_ms`](Self::sync_lag_ms)).
+    pub(in crate::ft8) const fn search_within(self, sync_lag_ms: Option<u32>) -> PassCtx {
+        PassCtx {
+            sync_lag_ms,
+            ..self
+        }
+    }
+
+    /// The coarse search's window of lag in seconds, when the caller gave one.
+    pub(in crate::ft8) fn sync_lag_s(self) -> Option<f32> {
+        self.sync_lag_ms.map(|ms| ms as f32 / 1000.0)
     }
 
     /// The band `sbase` is fitted over in a decode of `freq_min..freq_max`: the caller's

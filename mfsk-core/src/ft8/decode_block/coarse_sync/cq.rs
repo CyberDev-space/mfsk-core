@@ -47,16 +47,18 @@ const CQ_TONES: [(i32, usize); 9] = [
 
 /// [`coarse_sync_lag_dt`](super::coarse_sync_lag_dt) with the symbols of a `CQ` counted beside
 /// the Costas arrays: the same grid, channels, threshold and candidates, each lag scored by the
-/// best of the four figures of this module's doc.
+/// best of the four figures of this module's doc. `sync_lag_s` is the window of lag, as
+/// [`coarse_sync_lag_dt_within`](super::coarse_sync_lag_dt_within)'s.
 pub(crate) fn coarse_sync_cq_lag_dt(
     spec: &Spectrogram,
     freq_min: f32,
     freq_max: f32,
     sync_min: f32,
     max_cand: usize,
+    sync_lag_s: Option<f32>,
 ) -> Vec<SyncCandidate> {
     let _stage = crate::ft8::stage_timing::scope(crate::ft8::stage_timing::Stage::CoarseSync);
-    let Some(g) = sync_grid(spec.n_time, spec.n_freq, freq_min, freq_max, None) else {
+    let Some(g) = sync_grid(spec.n_time, spec.n_freq, freq_min, freq_max, sync_lag_s) else {
         return Vec::new();
     };
     select_candidates(&score_carriers_cq(spec, &g), &g, sync_min, max_cand, true)
@@ -176,7 +178,7 @@ mod tests {
     #[test]
     fn every_signal_is_found_where_it_is() {
         let spec = compute_spectrogram(&period(&SIGS, 2500.0, 3), 3000.0);
-        let cands = coarse_sync_cq_lag_dt(&spec, 200.0, 3000.0, 1.3, 1000);
+        let cands = coarse_sync_cq_lag_dt(&spec, 200.0, 3000.0, 1.3, 1000, None);
         for &(_, _, _, f0, dt, _) in &SIGS {
             // a bin (3.125 Hz) and a lag (40 ms), and the 20 ms of `(jpeak-0.5)*tstep`
             let near = cands
@@ -196,7 +198,7 @@ mod tests {
         let audio = period_of_symbols(&sigs, 1500.0, 4, |k| !costas(k));
         let spec = compute_spectrogram(&audio, 3000.0);
         let alone = coarse_sync_lag_dt(&spec, 200.0, 3000.0, 1.3, 1000);
-        let with_cq = coarse_sync_cq_lag_dt(&spec, 200.0, 3000.0, 1.3, 1000);
+        let with_cq = coarse_sync_cq_lag_dt(&spec, 200.0, 3000.0, 1.3, 1000, None);
         // within a bin, and within a symbol: eight of the nine symbols hold tone 0, so a lag a
         // little off still reads most of them
         let found = |cands: &[SyncCandidate], (_, _, _, f0, dt, _): Sig| {

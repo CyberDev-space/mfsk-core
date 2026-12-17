@@ -138,7 +138,7 @@ pub(crate) use coarse_sync::coarse_sync_cq_lag_dt;
 pub use coarse_sync::{
     GatedSearch, HARD_SYNC_POOL, PartialBlock2, SpecFill, coarse_allsum_len, coarse_sync,
     coarse_sync_banded, coarse_sync_gated, coarse_sync_gated_spec, coarse_sync_lag_dt,
-    coarse_sync_with_allsum, coarse_sync_with_allsum_and_lag,
+    coarse_sync_lag_dt_within, coarse_sync_with_allsum, coarse_sync_with_allsum_and_lag,
     coarse_sync_with_allsum_lag_and_partial, coarse_sync_with_allsum_lag_and_rows,
     coarse_sync_with_lag, coarse_sync_with_lag_and_partial, precompute_coarse_allsum,
     precompute_coarse_allsum_into,

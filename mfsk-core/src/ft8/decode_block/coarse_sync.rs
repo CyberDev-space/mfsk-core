@@ -91,6 +91,20 @@ pub fn coarse_sync_lag_dt(
     sync_min: f32,
     max_cand: usize,
 ) -> Vec<SyncCandidate> {
+    coarse_sync_lag_dt_within(spec, freq_min, freq_max, sync_min, max_cand, None)
+}
+
+/// [`coarse_sync_lag_dt`] over a window of `±sync_lag_s` seconds of lag when it is given, in place of the crate's
+/// (`SYNC_LAG_S_DEFAULT`, WSJT-X's ±2.5 s): the window of `DecodeRequest::<Ft8>::sync_lag`. `None` is
+/// [`coarse_sync_lag_dt`] itself.
+pub fn coarse_sync_lag_dt_within(
+    spec: &Spectrogram,
+    freq_min: f32,
+    freq_max: f32,
+    sync_min: f32,
+    max_cand: usize,
+    sync_lag_s: Option<f32>,
+) -> Vec<SyncCandidate> {
     let _stage = crate::ft8::stage_timing::scope(crate::ft8::stage_timing::Stage::CoarseSync);
     coarse_sync_inner(
         spec,
@@ -99,7 +113,7 @@ pub fn coarse_sync_lag_dt(
         sync_min,
         max_cand,
         None,
-        None,
+        sync_lag_s,
         PartialBlock2::Score,
         true,
     )

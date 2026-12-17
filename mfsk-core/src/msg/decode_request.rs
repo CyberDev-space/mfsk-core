@@ -938,6 +938,10 @@ pub struct DecodeRequest<'a, P: FrameDecodable, Pol: MessagePolicy = DefaultPoli
     /// arrays. Set by `DecodeRequest::<Ft8>::search_cq`; off by default.
     #[cfg_attr(not(feature = "ft8"), allow(dead_code))]
     pub(crate) search_cq: bool,
+    /// FT8 only: the coarse search's window of lag, `±` this many seconds, in place of the
+    /// crate's. Set by `DecodeRequest::<Ft8>::sync_lag`; `None` by default.
+    #[cfg_attr(not(feature = "ft8"), allow(dead_code))]
+    pub(crate) sync_lag_s: Option<f32>,
     /// FT8 only: the budget of the a7 and a8 list decoders. Set by
     /// `DecodeRequest::<Ft8>::list_budget`; `None`, the default: they ask nothing.
     #[cfg_attr(not(feature = "ft8"), allow(dead_code))]
@@ -1012,6 +1016,7 @@ impl<'a, P: FrameDecodable> DecodeRequest<'a, P, DefaultPolicy> {
             baseline_band: None,
             search_cells: crate::engine::search_cells::SearchCells::Power,
             search_cq: false,
+            sync_lag_s: None,
             list_budget: None,
             list_repeat: None,
             given_candidates: None,
@@ -1340,6 +1345,7 @@ impl<'a, P: SupportsMessageFilter, Pol: MessagePolicy> DecodeRequest<'a, P, Pol>
             baseline_band: self.baseline_band,
             search_cells: self.search_cells,
             search_cq: self.search_cq,
+            sync_lag_s: self.sync_lag_s,
             list_budget: self.list_budget,
             list_repeat: self.list_repeat,
             given_candidates: self.given_candidates,

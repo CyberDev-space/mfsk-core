@@ -313,6 +313,10 @@ pub struct Ft8Extras {
     /// arrays, as JTDX (`DecodeRequest::<Ft8>::search_cq`). Off by default, as WSJT-X. Not for
     /// the sniper.
     pub search_cq: bool,
+    /// The coarse search's window of lag, `±` this many seconds, in place of the crate's ±2.5 s
+    /// (`DecodeRequest::<Ft8>::sync_lag`): JTDX keeps a signal as late as +3.0 s. `None` (the
+    /// default): the crate's window, as WSJT-X. Not for the sniper.
+    pub sync_lag: Option<f32>,
     /// WSJT-X's a7 list decoder (`ft8_a7.f90`), fed by the decoder's own
     /// decodes of period `n - 2`.
     pub a7: bool,
@@ -1090,6 +1094,9 @@ fn ft8_decode(
             }
             req = req.search_cells(extras.search_cells);
             req = req.search_cq(extras.search_cq);
+            if let Some(seconds) = extras.sync_lag {
+                req = req.sync_lag(seconds);
+            }
             req.wsjtx_low_depth = s.low_depth;
             req.given_candidates = given.map(|g| g.0);
             if let Some(g) = given {

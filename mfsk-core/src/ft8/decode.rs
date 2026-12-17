@@ -1931,6 +1931,19 @@ impl<'a, Pol: MessagePolicy> DecodeRequest<'a, Ft8, Pol> {
         self
     }
 
+    /// The coarse search looks for a signal up to `seconds` either side of where it should
+    /// start, 0.5 s into the period, in place of the crate's ±2.5 s (`sync8.f90`'s `JZ=62`,
+    /// or `MFSK_SYNC_LAG_S`). A station whose clock is late by more than 2.5 s is not found
+    /// at all in that window, where JTDX finds it: JTDX's `ft8_decode.f90:162-165` (JTDX
+    /// 2.2.159) slides its ±2.5 s with the average DT of the band, and its `sync8.f90:189-193`
+    /// keeps a signal as late as +3.0 s. Taken by the request's own decoders (the single pass
+    /// and the SIC passes); the sniper and the block decoders search as WSJT-X. Not set by
+    /// default: the crate's window.
+    pub fn sync_lag(mut self, seconds: f32) -> Self {
+        self.sync_lag_s = Some(seconds);
+        self
+    }
+
     /// Fit the noise baseline the SNR is measured against over `low_hz..high_hz`, in place
     /// of the band that is searched.
     ///
@@ -2260,6 +2273,7 @@ fn base_pass_of<Pol: MessagePolicy>(req: &DecodeRequest<'_, Ft8, Pol>) -> PassCt
                 .map(|(low, high)| (low.round() as i32, high.round() as i32)),
         )
         .search_as(req.search_cells, req.search_cq)
+        .search_within(req.sync_lag_s.map(|s| (s * 1000.0).round() as u32))
 }
 
 /// The coarse search of pass `pass` (from 0) of `audio`: `sync8.f90`'s, on the spectrogram whose
@@ -2280,7 +2294,12 @@ fn search_pass<S: crate::engine::source::AudioSample>(
     #[cfg(not(feature = "old-s3-flow"))]
     if ctx.search_cq {
         return crate::ft8::decode_block::coarse_sync_cq_lag_dt(
-            &spec, freq_min, freq_max, sync_min, max_cand,
+            &spec,
+            freq_min,
+            freq_max,
+            sync_min,
+            max_cand,
+            ctx.sync_lag_s(),
         );
     }
     #[cfg(feature = "old-s3-flow")]
@@ -2288,7 +2307,14 @@ fn search_pass<S: crate::engine::source::AudioSample>(
         let _ = (ctx, pass);
         crate::ft8::decode_block::compute_spectrogram(audio, freq_max)
     };
-    crate::ft8::decode_block::coarse_sync_lag_dt(&spec, freq_min, freq_max, sync_min, max_cand)
+    crate::ft8::decode_block::coarse_sync_lag_dt_within(
+        &spec,
+        freq_min,
+        freq_max,
+        sync_min,
+        max_cand,
+        ctx.sync_lag_s(),
+    )
 }
 
 /// WSJT-X's EME-delay display shift (`ft8_decode.f90:234`,
