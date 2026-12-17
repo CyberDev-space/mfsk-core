@@ -68,6 +68,7 @@ pub mod ddc;
 pub mod decode;
 pub mod encode;
 #[cfg(any(feature = "fft-rustfft", feature = "fft-extern"))]
+pub mod repeat;
 #[cfg(any(feature = "fft-rustfft", feature = "fft-extern"))]
 pub mod subtract;
 

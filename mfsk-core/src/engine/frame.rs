@@ -392,7 +392,10 @@ pub enum DecodeMethod {
     /// the QSO context (`DecodeParams::qso` and `ap`); `None` for a free-form `ap_hint`, which locks
     /// whatever bits it names, and upstream has no number for that.
     Ap { iaptype: Option<u8> },
-    /// FT8's a7 list decode (`ft8_a7.f90`): the message is one of the calls heard before.
+    /// FT8's a7 list decode (`ft8_a7.f90`): the message is one of the calls heard before. Also
+    /// a message of an earlier cycle taken as sent again, by FT8's a7 (`list_repeat`, pass id
+    /// `ft8::list_decode::PASS_ID_A7_REPEAT`) or by FT4's repeat (`Ft4Extras::repeat`, pass id
+    /// `ft4::repeat::PASS_ID_REPEAT`).
     ListA7,
     /// FT8's a8 list decode: the message is one of the calls in the QSO.
     ListA8,

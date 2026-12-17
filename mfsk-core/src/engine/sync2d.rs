@@ -939,6 +939,7 @@ pub fn ft4_sync_search_window_with<P: SyncFrontEnd>(
         ds_rate,
         best_df,
         best_i0,
+        FINE_SPAN,
     );
 
     Sync2dResult {
@@ -1259,6 +1260,7 @@ impl Ft4CoarseSweep {
             *ds_rate,
             best_df,
             best_i0,
+            FINE_SPAN,
         );
         Sync2dResult {
             freq_hz: candidate.freq_hz + best_df,
@@ -1476,6 +1478,7 @@ pub fn ft4_sync_search_window_binned<P: SyncFrontEnd>(
         ds_rate,
         best_df,
         best_i0,
+        FINE_SPAN,
     );
 
     Sync2dResult {
@@ -1485,10 +1488,65 @@ pub fn ft4_sync_search_window_binned<P: SyncFrontEnd>(
     }
 }
 
-/// The exact +-4 Hz / +-5 sample refinement both FT4 coarse passes end
-/// with, extracted so the binned one can share it rather than carry a
-/// second copy. Bit-identical to what it replaced: same loop bounds,
-/// same order, same `score_flat_coherent`.
+/// How far the fine pass of both FT4 coarse passes looks around their winner: +-4 Hz in steps
+/// of 1 Hz and +-5 samples (`ft4_decode.f90` isync=2).
+const FINE_SPAN: (i32, i32) = (4, 5);
+
+/// Where FT4's four Costas blocks score best within `df_max` whole hertz and `di_max` samples of
+/// `freq_hz` and `i0`, every hertz and every sample of that searched: the place of a signal that
+/// was heard there in an earlier period, looked for again where it was. `cd0` is the baseband
+/// downsampled at `freq_hz`, of unit power, as [`ft4_sync_search`] takes it.
+///
+/// Unlike that search it does not look over the whole slot, nor 12 Hz either way: in a busy band
+/// another station's Costas blocks score better than those of a weak signal, and what is looked
+/// for here is the weak signal, at the place it had.
+pub fn ft4_sync_near<P: SyncFrontEnd>(
+    cd0: &[Complex<f32>],
+    freq_hz: f32,
+    i0: i32,
+    df_max: i32,
+    di_max: i32,
+) -> Sync2dResult {
+    let aligned = AlignedCd0::new(cd0);
+    let cd0 = aligned.get(cd0);
+    let d = SyncDims::of::<P>(12_000.0);
+    let flat_blocks: Vec<(i32, Vec<Complex<f32>>)> = P::SYNC_MODE
+        .blocks()
+        .iter()
+        .map(|b| {
+            let off = b.start_symbol as i32 * d.ds_spb as i32;
+            (off, cached_costas_ref_continuous(b.pattern, d.ds_spb))
+        })
+        .collect();
+    let mut twiddled: Vec<(i32, FlatRef)> = flat_blocks
+        .iter()
+        .map(|(off, flat)| (*off, FlatRef::with_len(flat.len())))
+        .collect();
+    let table_n = flat_blocks.iter().map(|(_, b)| b.len()).max().unwrap_or(0);
+    let mut scratch: Vec<Complex<f32>> = alloc::vec![Complex::new(0.0f32, 0.0); table_n];
+    let refs = P::SyncPhasors::build(d.ds_rate, table_n);
+    let (score, df, i0) = ft4_fine_pass::<P>(
+        cd0,
+        &flat_blocks,
+        &mut twiddled,
+        &mut scratch,
+        &refs,
+        d.ds_rate,
+        0.0,
+        i0,
+        (df_max, di_max),
+    );
+    Sync2dResult {
+        freq_hz: freq_hz + df,
+        i0,
+        score,
+    }
+}
+
+/// The refinement both FT4 coarse passes end with, +-`span.0` Hz in steps of 1 Hz by
+/// +-`span.1` samples around their winner ([`FINE_SPAN`]), extracted so the binned one can share
+/// it rather than carry a second copy, and [`ft4_sync_near`]'s whole search. Bit-identical to
+/// what it replaced: same loop bounds, same order, same `score_flat_coherent`.
 ///
 /// Takes the already-built references rather than building its own —
 /// `cached_costas_ref_continuous` is uncached on `no_std`, so a second
@@ -1504,14 +1562,15 @@ fn ft4_fine_pass<P: SyncFrontEnd>(
     ds_rate: f32,
     coarse_df: f32,
     coarse_i0: i32,
+    span: (i32, i32),
 ) -> (f32, f32, i32) {
     let mut best_score = f32::NEG_INFINITY;
     let mut best_df = coarse_df;
     let mut best_i0 = coarse_i0;
-    for si in -4i32..=4 {
+    for si in -span.0..=span.0 {
         let df = coarse_df + si as f32;
         twiddle_all(twiddled, flat_blocks, scratch, refs, df, ds_rate);
-        for di in -5i32..=5 {
+        for di in -span.1..=span.1 {
             let i0 = coarse_i0 + di;
             let s = twiddled
                 .iter()

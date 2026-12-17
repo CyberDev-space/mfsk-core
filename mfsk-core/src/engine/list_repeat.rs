@@ -1,6 +1,7 @@
 //! A message looked for again as it was sent one cycle earlier: the test FT8's a7 list decoder
 //! puts to it where the list itself finds nothing (`DecodeRequest::<Ft8>::list_repeat`,
-//! `Ft8Extras::a7_repeat`).
+//! `Ft8Extras::a7_repeat`), and FT4's repeat to a message of its last four cycles
+//! (`Ft4Extras::repeat`, [`crate::ft4::repeat`]).
 //!
 //! The idea is JTDX's (`lib/ft8sd1.f90` and `lib/ft8sd.f90` of JTDX 2.2.159): a station that
 //! was decoded one cycle earlier and is not decoded now has most likely sent the same message
@@ -49,9 +50,13 @@ pub struct ListRepeat {
 impl ListRepeat {
     /// Whether `codeword`, whose first `message_bits` bits are the message, is borne out by
     /// the bit metrics `llr` (positive for a 1).
-    // FT8's list decoder is the one caller, and it is built with an FFT backend only.
+    // FT8's list decoder and FT4's repeat are the callers, and they are built with an FFT
+    // backend only.
     #[cfg_attr(
-        not(all(feature = "ft8", any(feature = "fft-rustfft", feature = "fft-extern"))),
+        not(all(
+            any(feature = "ft8", feature = "ft4"),
+            any(feature = "fft-rustfft", feature = "fft-extern")
+        )),
         allow(dead_code)
     )]
     pub(crate) fn accepts(self, codeword: &[u8], llr: &[f32], message_bits: usize) -> bool {
@@ -64,7 +69,10 @@ impl ListRepeat {
 /// with the sign its bit gives it, over the root of the sum of their squares. 0 when the
 /// metrics are all zero.
 #[cfg_attr(
-    not(all(feature = "ft8", any(feature = "fft-rustfft", feature = "fft-extern"))),
+    not(all(
+        any(feature = "ft8", feature = "ft4"),
+        any(feature = "fft-rustfft", feature = "fft-extern")
+    )),
     allow(dead_code)
 )]
 pub(crate) fn agreement(bits: &[u8], llr: &[f32]) -> f32 {

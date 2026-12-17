@@ -350,6 +350,17 @@ pub struct Ft4Extras {
     /// square RR73 (32373): one more a-priori hypothesis where `iaptype` 6 runs
     /// ([`ApHint::grid_rr73`]). Off by default.
     pub grid_rr73: bool,
+    /// Messages of earlier periods of this sequence, such as its decodes of the last four, each
+    /// looked for again as it is at the place it had, once the decode is done, in the audio less
+    /// what the decode found, and the bounds of the test a message has to pass there to be
+    /// taken as sent again ([`ListRepeat`](crate::engine::list_repeat::ListRepeat)). A message
+    /// the decode has found is not looked for, nor one from a station it has heard sending
+    /// something else ([`crate::ft4::repeat`], jtdx_contest's hint memory). What is taken carries
+    /// pass id [`PASS_ID_REPEAT`](crate::ft4::repeat::PASS_ID_REPEAT) and method
+    /// [`DecodeMethod::ListA7`](crate::engine::frame::DecodeMethod::ListA7), and
+    /// [`SlotInput::list_budget`] stops the look. `None` (the default): nothing is looked for,
+    /// as WSJT-X.
+    pub repeat: Option<(Vec<DecodeResult>, crate::engine::list_repeat::ListRepeat)>,
 }
 
 /// FST4's library options.
@@ -1196,7 +1207,25 @@ impl Decodable for crate::Ft4 {
                     Ft4Strategy::SicRounds(n) => req.sic_rounds(n),
                 };
                 req = req.ap_hint(&ap);
-                run(req, extras.filter)
+                let mut out = run(req, extras.filter);
+                if let Some((list, bounds)) = &extras.repeat {
+                    let (taken, stopped) = crate::ft4::repeat::look(
+                        pcm,
+                        list,
+                        &out.results,
+                        *bounds,
+                        params.band_hz,
+                        slot.list_budget,
+                        |r| {
+                            if let Some(cb) = cb {
+                                cb(r);
+                            }
+                        },
+                    );
+                    out.results.extend(taken);
+                    out.budget.exhausted |= stopped;
+                }
+                out
             },
         )
         .0

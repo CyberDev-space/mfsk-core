@@ -596,3 +596,103 @@ without the switch, and its slowest period 0.02 s more.
 | Switch | What it adds |
 |---|---|
 | `msg::ap::ApHint::nonstandard` | a `call2` that `pack28` refuses is locked as WSJT-X sends it: in its field with the flag set (`/P`, `/R`), or in full in type 4 and as a hash in the report of type 1 (any other). The grid code of `RR73` (passes 13 and 25) is not tried for a callsign type 4 sends. A hash field stands for the callsign locked as a hash where every locked bit came back as it was locked. Not set by default |
+
+### FT4's repeat (`Ft4Extras::repeat`)
+
+FT4's decoder has no list, in WSJT-X or in JTDX, but in FT4 too a station sends its message
+again until it hears what it waits for. jtdx_contest keeps the decodes of the last four periods
+of each sequence (`nft4hintdepth`, `lib/ft4_mod1.f90`) and, where its search has a candidate
+within 3 Hz and 0.1 s of one of them (`ft4hint_find`, `ft4hint_near`), decodes the candidate
+once more with all 77 bits of that message fixed (`iaptype` 7, `lib/ft4b.f90`), taking it when
+belief propagation converges or the OSD's best is that codeword. The idea is taken; the test is
+the one FT8's repeat makes (`list_repeat`, above), and the place is looked for whether or not
+the search has a candidate there.
+
+**What is looked for, and where.** `Ft4Extras::repeat` gives the decoder messages of earlier
+periods, such as its decodes of the last four of the sequence, the latest first, and the bounds
+of the test. Once the decode of the period is done, each message is looked for in the audio
+less every signal the decode found, within 3 Hz either way in steps of 1 Hz and 67 samples of
+the baseband either way (0.1 s) of where it was heard (`engine::sync2d::ft4_sync_near`: the
+fine search FT4's coarse passes end with, over a span the caller gives), and its codeword is
+laid against the bit metrics of the signal at the best place. A message the decode has found
+is not looked for, nor one whose sender the decode has heard sending something else (the
+second callsign of a standard message), nor one from outside the band; of two of the same
+message the first is. The look keeps to `SlotInput::list_budget`. That there is no candidate
+does not stop it: of the repeats taken on the recordings below, a quarter (307 of 1167) had 8
+or fewer of the 16 sync tones right at their place, and the decoder takes a candidate from 9.
+
+**The metrics** are those of four symbols together (`llrc`, `nsym=4` of
+`get_ft4_bitmetrics.f90`), not FT8's `llrd`: the signals a repeat finds are weak and steady. At
+bounds on the check figure that let 0.2 to 0.25 false repeats through, with the message figure
+at 2.0, on the recordings below:
+
+| The metrics the figures are taken on | New messages |
+|---|---|
+| `llra`, single symbols | 1027 |
+| `llrb`, pairs of symbols | 1087 |
+| `llrc`, four symbols | 1150 |
+| `llrd`, single symbols, each bit's difference over the larger of its two tones | 987 |
+| a pass in any of the four | 1199 |
+
+**False repeats** are counted as for FT8, with 16 decoys an entry. Where it can be checked it
+holds for FT4 too: of the 20 692 entries whose sender the period has decoded sending another
+message, which are not looked for, 60 pass a check figure of 2.5 where the decoys say 60.9, 10
+pass 3.0 for 12.0, and 2 pass 3.5 for 1.6. One of them passes 3.75 and 2.0, and it is not a
+false one: the station sends two messages in each period, to two stations, and jtdx_contest's
+hint memory finds the same one.
+
+Measured on 2175 consecutive periods of FT4 from one off-air series on 20 m, at the true
+sample rate. A caller that keeps one decoder over the periods, without the repeat, looked once
+more at the end of each period's decode, in the audio less everything it had found, for each
+message of the last four periods of the sequence that the period did not have, leaving out
+those whose sender the period had. A new message is counted as borne out when jtdx_contest
+(`6b70e6d`) or WSJT-X 3.0.2 has it in that period, and as contradicted when another decode of
+its sender there says something else:
+
+| Bounds: check, message | New messages | Borne out | Contradicted | False repeats to expect |
+|---|---|---|---|---|
+| 3.5, 2.0 | 1202 | 446 | 0 | 0.88 |
+| 3.75, 2.0 | 1167 | 445 | 0 | 0.38 |
+| 4.0, 2.0 | 1128 | 444 | 0 | 0.25 |
+| 3.75, 1.0 | 1223 | 458 | 0 | 0.62 |
+| 3.75, none | 1286 | 474 | 0 | 1.00 |
+
+**What a caller gets.** The same caller, giving the repeat what it decoded in the last four
+periods of the sequence at its first decode of a period and twice more after later passes, in
+what is left, with the bounds 3.75 and 2.0 FT8 has, finds 20 269 different messages in the
+2175 periods, against 18 827 without the repeat: 1442 more (7.7 %), 1456 new and 14 lost.
+jtdx_contest finds 19 547 on the same recordings (19 026 with its hint memory off), WSJT-X
+18 499. Of the 1456 new messages 521 are borne out and none is contradicted. Of the 535
+messages jtdx_contest finds only with its hint memory, the caller had 205 and has 459. Of
+the 1673 repeats, 1640 come in the first decode of their period.
+
+The caller leaves out of the list what a station sent at a place where a later period of the
+sequence heard another station, within the 3 Hz looked through: the place has been taken.
+jtdx_contest leaves out more, everything of a deeper period that the newer one had something
+near (`ft4hint_find`), and so the earlier messages of the same station too. That costs the
+caller 9 messages of the 20 278 it finds without it.
+
+**False decodes.** The caller decodes the same series with every second period of either
+sequence replaced by a version of it that holds no signal (reversed in time, mirrored in
+frequency, or both), having heard the real periods between: 6525 such periods. It makes 21
+false decodes there, where it made 19 without the repeat. One is a message of the list taken
+by chance in noise, at -21 dB, from a station no decoder hears in that period, as often as
+the decoys say. The other repeats a false decode the caller made from the same version of the
+same station two cycles before: a false decode its source gives again, wherever that source
+is not decoded and taken out. The place rule above takes out a third such one. Messages the
+recording itself holds, read where the version put their station, are not counted: the image
+of a station that has moved since lies over where it was heard, one of its tones on one of
+the place's, and comes and goes with the message; a station's own reversal at its place has
+its data symbols in the opposite order, so the test sees the same pairs of symbols from
+either end and for some messages both of its figures agree together (a frame of one such
+message in noise, reversed, gives 3.1 and 3.9). There are six of those.
+
+**Time.** On 100 periods of the series, the first decode of a period, which reads the list
+at the depth that has it, takes a caller that keeps one decoder 0.05 s on average with the
+repeat and 0.04 s without, and its slowest period 0.08 to 0.09 s against 0.07 to 0.08 s: the
+two measured in turn on the same free machine, in four states of a QSO and two rounds each.
+
+| Switch | What it adds |
+|---|---|
+| `decoder::Ft4Extras::repeat` | `(messages, bounds)`: once the decode is done, each message is looked for again near where it was heard, in the audio less what the decode found, and taken when both figures reach `bounds` (`engine::list_repeat::ListRepeat`). A decode found so has pass id `ft4::repeat::PASS_ID_REPEAT` (32), method `DecodeMethod::ListA7`, quality 1.0 and its `hard_errors` counted on `llrc`. `None` by default: nothing is looked for |
+| `engine::sync2d::ft4_sync_near` | the best place of FT4's Costas arrays within a given number of hertz and samples of a place; the fine pass of the coarse search, whose span stays what it was |
