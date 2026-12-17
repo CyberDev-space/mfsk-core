@@ -130,6 +130,23 @@ impl FrameDecodable for Ft4 {
 
 impl crate::msg::decode_request::SupportsWideBandAp for Ft4 {}
 
+impl<'a, Pol: MessagePolicy> DecodeRequest<'a, Ft4, Pol> {
+    /// When the decode at the winner of a candidate's Δt search gives nothing, refine the
+    /// runner-up of its coarse sweep ([`crate::engine::sync2d::Ft4RunnerUp`]) and decode there
+    /// too, where both reach WSJT-X's least sync score: jtdx_contest's second DT peak (`lib/ft4b.f90`,
+    /// item 57, after FT8's second DT peak of each bin). The weaker of two stations on one
+    /// carrier, whose signal starts 48 ms or more from the stronger one's. jtdx_contest tries it
+    /// when its three segments of the Δt search gave nothing; the search here is one sweep over
+    /// their union. Taken by the single pass and by every SIC round. The runner-up is decoded
+    /// by belief propagation alone, without the OSD and the a-priori rungs jtdx_contest runs
+    /// there as at its segments: on off-air periods without signals, those made false decodes
+    /// the rest of the decode does not (`FORK.md`). Off by default, as WSJT-X and JTDX.
+    pub fn second_peak(mut self, on: bool) -> Self {
+        self.second_peak = on;
+        self
+    }
+}
+
 /// FT4 reaches the message-text stage through the generic pipeline's
 /// `InfoAccept` seam rather than an engine of its own, so both of its
 /// strategies carry the policy and either can be rebuilt for a new one.
@@ -211,6 +228,7 @@ impl SupportsSicRounds for Ft4 {
             req.budget,
             &ap,
             &accept,
+            req.second_peak,
         );
         // Multi-pass SIC has no single "the" cache (residual changes every
         // pass) — rebuild from the original audio, matching the shape
@@ -257,6 +275,99 @@ mod tests {
                 i_start: 0,
             });
             assert_eq!(via_trait, pipeline::ft4_snr_db(cand_score));
+        }
+    }
+}
+
+#[cfg(test)]
+mod second_peak_tests {
+    use super::Ft4;
+    use crate::decoder::{Decoder, SlotInput, default_params};
+    use crate::engine::tx::{dt0_buffer_start, message_to_tones, synth_lead_samples, synthesize};
+    use crate::engine::{FrameLayout, ModulationParams};
+    use crate::msg::wsjt77::pack77;
+
+    /// 7.5 s of noise of unit power, scaled to `i16`, with each `(frame, dt_sec)` of `frames`
+    /// added.
+    fn air(frames: &[(&[f32], f32)], seed: u64) -> Vec<i16> {
+        // splitmix64 and Box-Muller, as `ft4::repeat`'s tests.
+        let mut state = seed;
+        let mut uniform = || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            (((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32).max(1e-9)
+        };
+        let mut x: Vec<f32> = (0..90_000)
+            .map(|_| {
+                let (u1, u2) = (uniform(), uniform());
+                (-2.0 * u1.ln()).sqrt() * (2.0 * core::f32::consts::PI * u2).cos()
+            })
+            .collect();
+        for &(frame, dt_sec) in frames {
+            let start = dt0_buffer_start::<Ft4>(12_000) + (dt_sec * 12_000.0) as usize;
+            for (v, &s) in x[start..].iter_mut().zip(frame) {
+                *v += s;
+            }
+        }
+        x.iter().map(|&v| (v * 1000.0).round() as i16).collect()
+    }
+
+    /// The frame of `message` at 1500 Hz, at `snr_db` in 2500 Hz as WSJT-X gives it.
+    fn frame(message: &[u8; 77], snr_db: f32) -> Vec<f32> {
+        let amplitude = (4.0 * 10f32.powf(snr_db / 10.0) * 2500.0 / 12_000.0).sqrt();
+        synthesize::<Ft4>(&message_to_tones::<Ft4>(message), 12_000, 1500.0, amplitude)
+    }
+
+    /// `frame` with its data symbols silent: the sync of a station that holds nothing to read,
+    /// such as what a subtraction that missed leaves of one.
+    fn sync_only(mut frame: Vec<f32>) -> Vec<f32> {
+        let (lead, nsps) = (synth_lead_samples::<Ft4>(12_000), Ft4::NSPS as usize);
+        for k in 0..Ft4::N_SYMBOLS as usize {
+            let sync = Ft4::SYNC_MODE.blocks().iter().any(|b| {
+                (b.start_symbol as usize..b.start_symbol as usize + b.pattern.len()).contains(&k)
+            });
+            if !sync {
+                frame[lead + k * nsps..lead + (k + 1) * nsps].fill(0.0);
+            }
+        }
+        frame
+    }
+
+    fn decode(audio: &[i16], second_peak: bool) -> Vec<[u8; 77]> {
+        let mut decoder = Decoder::<Ft4>::new(default_params(crate::Mode::Ft4));
+        decoder.extras_mut().second_peak = second_peak;
+        decoder
+            .decode(&SlotInput::i16(audio))
+            .rows
+            .into_iter()
+            .map(|r| *r.native.message77())
+            .collect()
+    }
+
+    #[test]
+    fn the_weaker_of_two_stations_on_one_carrier_is_read_at_the_second_peak() {
+        // The sync of a station 2 dB above another on the same carrier, which starts 0.5 s
+        // after it, with nothing to read in it: the best place of the search is its start,
+        // where nothing decodes, and the runner-up of the sweep is where the other station
+        // starts. Belief propagation reads the other station there.
+        let real = pack77("CQ", "K1ABC", "FN42").unwrap();
+        let weak = frame(&real, -8.0);
+        let decoy = sync_only(frame(&pack77("CQ", "W9XYZ", "EN37").unwrap(), -6.0));
+        for seed in 1..=10 {
+            assert_eq!(
+                decode(&air(&[(&weak, 0.5)], seed), false),
+                [real],
+                "seed {seed}"
+            );
+            assert!(
+                decode(&air(&[(&decoy, 0.0)], seed), true).is_empty(),
+                "seed {seed}"
+            );
+            let both = air(&[(&decoy, 0.0), (&weak, 0.5)], seed);
+            assert!(decode(&both, false).is_empty(), "seed {seed}");
+            assert_eq!(decode(&both, true), [real], "seed {seed}");
         }
     }
 }

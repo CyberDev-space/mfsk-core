@@ -696,3 +696,66 @@ two measured in turn on the same free machine, in four states of a QSO and two r
 |---|---|
 | `decoder::Ft4Extras::repeat` | `(messages, bounds)`: once the decode is done, each message is looked for again near where it was heard, in the audio less what the decode found, and taken when both figures reach `bounds` (`engine::list_repeat::ListRepeat`). A decode found so has pass id `ft4::repeat::PASS_ID_REPEAT` (32), method `DecodeMethod::ListA7`, quality 1.0 and its `hard_errors` counted on `llrc`. `None` by default: nothing is looked for |
 | `engine::sync2d::ft4_sync_near` | the best place of FT4's Costas arrays within a given number of hertz and samples of a place; the fine pass of the coarse search, whose span stays what it was |
+
+### FT4's second DT peak (`Ft4Extras::second_peak`)
+
+WSJT-X looks for an FT4 candidate's start in three segments of the period, one after the
+other, and decodes at the best place of each segment that sync scores well enough
+(`ft4_decode.f90`, `iseg`). The search here is one sweep over their union, and decodes at its
+one best place: trying the three segments' best places came to nothing on the author's AWGN
+sweep (`docs/historical/FT4_BENCHMARK_LOG.md`, section 11). jtdx_contest adds a fourth try
+(`lib/ft4b.f90`, `iseg=4`, item 57 of its list, after FT8's second DT peak of each bin): its
+coarse sweep keeps the runner-up, the best place 32 samples (48 ms) or more from the winner of
+the moment, the winner it displaces included, and when no segment decoded, it refines that
+place over ±4 Hz and ±5 samples and decodes there. The weaker of two stations on one carrier,
+whose start lies in the shadow of the stronger one's.
+
+**What is done.** `Ft4Extras::second_peak`, or `DecodeRequest::<Ft4>::second_peak`: the
+coarse sweep keeps the runner-up as jtdx_contest does
+(`engine::sync2d::ft4_sync_search_runner_up`), and when the decode at the winner gives nothing,
+the runner-up is refined (`ft4_refine_runner_up`, the fine pass of the winner) and decoded,
+where it and its refinement both reach WSJT-X's least sync score, 1.2 in `sync4d`'s units
+(153.6 in this crate's, which sums each Costas block's 128 products where `sync4d` averages 64).
+The single pass and every SIC round take it. The winner, its refinement and everything after
+them are those of the sweep without it, bit for bit.
+
+**By belief propagation alone.** jtdx_contest decodes the runner-up as it decodes its
+segments, with the OSD and the a-priori passes. Here belief propagation alone decodes it: at the
+runner-up of a candidate whose best place gave nothing, the rest of the ladder found false
+decodes the decoder does not make without it. Measured on the recordings of FT4's repeat above,
+by the same caller, with the repeat:
+
+| At the second DT peak | Different messages | New | Borne out | False decodes in 6525 periods |
+|---|---|---|---|---|
+| nothing (no second peak) | 20 269 | | | 21 |
+| the whole ladder: BP, the OSD, the a-priori rungs | 20 427 | 160 | 102 | 26 |
+| BP and the OSD | 20 418 | 152 | 101 | 22 |
+| BP alone | 20 386 | 120 | 78 | 21 |
+
+Of the five false decodes the whole ladder adds, three are a `CQ` the a-priori rung for `CQ`
+took in noise, a fourth is one of them the repeat took again two periods of its sequence later,
+and the fifth is a `CQ` from a nonstandard callsign the OSD took.
+
+**What a caller gets.** The same caller finds 20 386 different messages in the 2175 periods
+with the second peak, against 20 269 without it: 117 more (0.6 %), 120 new and 3 lost, of which
+one is in jtdx_contest or WSJT-X. Of the 120 new messages 78 are borne out and 103 come in the
+first decode of their period. One is contradicted, and it is not a false one: it is the station
+that sends two messages in each period, to two stations, and this is the second, the next
+message of the pair it sent from the same place a period before. The senders of the other 41
+are heard in other periods. Of the 144 messages jtdx_contest finds only with its second DT peak
+(19 547 with it, 19 410 without), the caller had 88 and has 109. Of the 20 019 messages
+jtdx_contest or WSJT-X has, it had 19 092 and has 19 169.
+
+**False decodes.** In the 6525 periods without a signal of the repeat's measurement, the
+caller makes the same 21 false decodes with the second peak as without it.
+
+**Time.** On 100 periods of the series, the first decode of a period takes a caller that keeps
+one decoder 0.05 s on average with the second peak and without it, and its slowest period 0.08
+to 0.09 s either way: the two measured in turn on the same free machine, in four states of a QSO
+and two rounds each.
+
+| Switch | What it adds |
+|---|---|
+| `decoder::Ft4Extras::second_peak` | when the decode at the winner of a candidate's Δt search gives nothing, decode at the runner-up of its coarse sweep too, refined, by belief propagation alone, where both reach WSJT-X's least sync score. `false` by default |
+| `msg::DecodeRequest::<Ft4>::second_peak` | the same, for a caller of the request API |
+| `engine::sync2d::ft4_sync_search_runner_up`, `ft4_refine_runner_up` | the Δt search with the runner-up of its coarse sweep (`Ft4RunnerUp`), and the fine pass around it |

@@ -593,6 +593,43 @@ pub fn ft4_sync_search<P: SyncFrontEnd>(
     ft4_sync_search_window::<P>(cd0, candidate, -344, 1012)
 }
 
+/// How far from the winner of FT4's coarse Δt sweep its runner-up lies at the least, in `cd0`
+/// samples: 32, about 48 ms (jtdx_contest's second DT peak, `lib/ft4b.f90`, item 57).
+pub const FT4_RUNNER_UP_SAMPLES: i32 = 32;
+
+/// The best place of FT4's coarse Δt sweep apart from its winner, as jtdx_contest keeps it while
+/// it sweeps (`smax2g`, `ib2g`, `idf2g` of `lib/ft4b.f90`): a winner that a better place
+/// [`FT4_RUNNER_UP_SAMPLES`] or more from it displaces, or a place that far from the winner of the
+/// moment that scores better than the runner-up. The weaker of two stations on one carrier whose
+/// signals start apart in time, which the stronger one's peak hides; jtdx_contest decodes there
+/// once more when the winner gives nothing ([`ft4_refine_runner_up`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ft4RunnerUp {
+    /// Its offset from the carrier the sweep was centred on, Hz.
+    pub df: f32,
+    /// Its symbol-0 sample offset in `cd0`.
+    pub i0: i32,
+    /// Its coarse sync score.
+    pub score: f32,
+}
+
+/// [`ft4_sync_search`], and the runner-up of its coarse sweep ([`Ft4RunnerUp`]); `None` when no
+/// place lies far enough from the winner. The winner and its refinement are the same as that
+/// search's.
+pub fn ft4_sync_search_runner_up<P: SyncFrontEnd>(
+    cd0: &[Complex<f32>],
+    candidate: &SyncCandidate,
+) -> (Sync2dResult, Option<Ft4RunnerUp>) {
+    let d = SyncDims::of::<P>(12_000.0);
+    let n = P::SYNC_MODE
+        .blocks()
+        .first()
+        .map(|b| b.pattern.len() * d.ds_spb)
+        .unwrap_or(0);
+    let refs = P::SyncPhasors::build(d.ds_rate, n);
+    ft4_sync_search_window_runner_up::<P>(cd0, candidate, -344, 1012, &refs)
+}
+
 /// The Δt search's coarse-pass carrier phasors, built once and read by
 /// every candidate in a slot.
 ///
@@ -797,6 +834,18 @@ pub fn ft4_sync_search_window_with<P: SyncFrontEnd>(
     ib_max: i32,
     refs: &P::SyncPhasors,
 ) -> Sync2dResult {
+    ft4_sync_search_window_runner_up::<P>(cd0, candidate, ib_min, ib_max, refs).0
+}
+
+/// [`ft4_sync_search_window_with`], and the runner-up of its coarse sweep ([`Ft4RunnerUp`]).
+/// Keeping it changes neither the winner nor its refinement.
+pub fn ft4_sync_search_window_runner_up<P: SyncFrontEnd>(
+    cd0: &[Complex<f32>],
+    candidate: &SyncCandidate,
+    ib_min: i32,
+    ib_max: i32,
+    refs: &P::SyncPhasors,
+) -> (Sync2dResult, Option<Ft4RunnerUp>) {
     // See [`AlignedCd0`]; same reasoning as `fst4_sync_search`.
     let aligned = AlignedCd0::new(cd0);
     let cd0 = aligned.get(cd0);
@@ -892,6 +941,11 @@ pub fn ft4_sync_search_window_with<P: SyncFrontEnd>(
     let mut best_df = 0.0f32;
     let mut best_i0 = ((candidate.dt_sec + P::TX_START_OFFSET_S) * ds_rate).round() as i32;
     let mut best_score = f32::NEG_INFINITY;
+    let mut runner_up = Ft4RunnerUp {
+        df: 0.0,
+        i0: 0,
+        score: f32::NEG_INFINITY,
+    };
 
     // The coarse sweep, from the cache when there is one. The two
     // arms visit the same `df` values in the same order and score with
@@ -901,17 +955,30 @@ pub fn ft4_sync_search_window_with<P: SyncFrontEnd>(
                        df: f32,
                        best_score: &mut f32,
                        best_df: &mut f32,
-                       best_i0: &mut i32| {
+                       best_i0: &mut i32,
+                       runner_up: &mut Ft4RunnerUp| {
         let mut i0 = ib_min;
         while i0 <= ib_max {
             let s = twiddled
                 .iter()
                 .map(|(off, flat)| score_flat_coherent(cd0, flat, i0 + off))
                 .sum::<f32>();
+            // The runner-up as jtdx_contest keeps it (`lib/ft4b.f90`, the coarse loop of the
+            // first sweep): it reads the winner of the moment, never changes it.
+            let apart = (i0 - *best_i0).abs() >= FT4_RUNNER_UP_SAMPLES;
             if s > *best_score {
+                if apart && *best_score > runner_up.score {
+                    *runner_up = Ft4RunnerUp {
+                        df: *best_df,
+                        i0: *best_i0,
+                        score: *best_score,
+                    };
+                }
                 *best_score = s;
                 *best_df = df;
                 *best_i0 = i0;
+            } else if apart && s > runner_up.score {
+                *runner_up = Ft4RunnerUp { df, i0, score: s };
             }
             i0 += COARSE_DT_STEP;
         }
@@ -925,7 +992,14 @@ pub fn ft4_sync_search_window_with<P: SyncFrontEnd>(
     while idf <= COARSE_DF_MAX {
         let df = idf as f32;
         twiddle_all(&mut twiddled, &flat_blocks, scratch, refs, df, ds_rate);
-        scan_coarse(&twiddled, df, &mut best_score, &mut best_df, &mut best_i0);
+        scan_coarse(
+            &twiddled,
+            df,
+            &mut best_score,
+            &mut best_df,
+            &mut best_i0,
+            &mut runner_up,
+        );
         idf += COARSE_DF_STEP;
     }
 
@@ -942,11 +1016,14 @@ pub fn ft4_sync_search_window_with<P: SyncFrontEnd>(
         FINE_SPAN,
     );
 
-    Sync2dResult {
-        freq_hz: candidate.freq_hz + best_df,
-        i0: best_i0,
-        score: best_score,
-    }
+    (
+        Sync2dResult {
+            freq_hz: candidate.freq_hz + best_df,
+            i0: best_i0,
+            score: best_score,
+        },
+        (runner_up.score > f32::NEG_INFINITY).then_some(runner_up),
+    )
 }
 
 /// The references and scratch one worker needs to run
@@ -1507,6 +1584,29 @@ pub fn ft4_sync_near<P: SyncFrontEnd>(
     df_max: i32,
     di_max: i32,
 ) -> Sync2dResult {
+    ft4_fine_at::<P>(cd0, freq_hz, 0.0, i0, (df_max, di_max))
+}
+
+/// The fine pass of FT4's coarse search around the runner-up of its sweep, as jtdx_contest
+/// refines it before it decodes there (`iseg=4` of `lib/ft4b.f90`, `isync=2` alone): +-4 Hz in
+/// steps of 1 Hz by +-5 samples. `cd0` and `freq_hz` are those the sweep was given.
+pub fn ft4_refine_runner_up<P: SyncFrontEnd>(
+    cd0: &[Complex<f32>],
+    freq_hz: f32,
+    runner_up: &Ft4RunnerUp,
+) -> Sync2dResult {
+    ft4_fine_at::<P>(cd0, freq_hz, runner_up.df, runner_up.i0, FINE_SPAN)
+}
+
+/// [`ft4_fine_pass`] around `df` and `i0` of the baseband `cd0`, downsampled at `freq_hz`, with
+/// references of its own.
+fn ft4_fine_at<P: SyncFrontEnd>(
+    cd0: &[Complex<f32>],
+    freq_hz: f32,
+    df: f32,
+    i0: i32,
+    span: (i32, i32),
+) -> Sync2dResult {
     let aligned = AlignedCd0::new(cd0);
     let cd0 = aligned.get(cd0);
     let d = SyncDims::of::<P>(12_000.0);
@@ -1532,9 +1632,9 @@ pub fn ft4_sync_near<P: SyncFrontEnd>(
         &mut scratch,
         &refs,
         d.ds_rate,
-        0.0,
+        df,
         i0,
-        (df_max, di_max),
+        span,
     );
     Sync2dResult {
         freq_hz: freq_hz + df,
@@ -1719,6 +1819,65 @@ mod ft4_coarse_ref_cache_tests {
                     "score differs at {freq} Hz, window ({lo}, {hi})"
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod ft4_runner_up_tests {
+    use super::*;
+    use crate::engine::FrameLayout;
+    use crate::ft4::Ft4;
+
+    /// FT4's baseband, in noise, with the four Costas blocks of a frame on the carrier at each
+    /// `(i0, amplitude)` of `frames`.
+    fn costas_frames(frames: &[(i32, f32)]) -> Vec<Complex<f32>> {
+        let d = SyncDims::of::<Ft4>(12_000.0);
+        let mut state = 0x9E37_79B9u32;
+        let mut noise = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) as i16 as f32 / 65_536.0
+        };
+        let mut cd0: Vec<Complex<f32>> =
+            (0..5_120).map(|_| Complex::new(noise(), noise())).collect();
+        for &(i0, amplitude) in frames {
+            for b in Ft4::SYNC_MODE.blocks() {
+                let off = b.start_symbol as i32 * d.ds_spb as i32;
+                let block = cached_costas_ref_continuous(b.pattern, d.ds_spb);
+                for (k, r) in block.iter().enumerate() {
+                    let j = usize::try_from(i0 + off + k as i32).unwrap();
+                    cd0[j] += r * amplitude;
+                }
+            }
+        }
+        cd0
+    }
+
+    const CAND: SyncCandidate = SyncCandidate {
+        freq_hz: 1_500.0,
+        dt_sec: 0.0,
+        score: 1.0,
+    };
+
+    #[test]
+    fn the_runner_up_is_the_weaker_frame_on_the_carrier() {
+        // A frame and a weaker one 400 samples (0.6 s) from it, either way round: where the
+        // sweep meets the weaker first, the winner it was is displaced, and kept as the
+        // runner-up.
+        for (strong, weak) in [(200, 600), (600, 200)] {
+            let cd0 = costas_frames(&[(strong, 1.0), (weak, 0.6)]);
+            let (winner, runner_up) = ft4_sync_search_runner_up::<Ft4>(&cd0, &CAND);
+            assert_eq!((winner.i0, winner.freq_hz), (strong, 1_500.0));
+            let runner_up = runner_up.expect("the weaker frame");
+            assert_eq!((runner_up.i0, runner_up.df), (weak, 0.0));
+            assert!(runner_up.score < winner.score);
+            let refined = ft4_refine_runner_up::<Ft4>(&cd0, CAND.freq_hz, &runner_up);
+            assert_eq!((refined.i0, refined.freq_hz), (weak, 1_500.0));
+            // Keeping it changes nothing of the winner.
+            let plain = ft4_sync_search::<Ft4>(&cd0, &CAND);
+            assert_eq!(plain.i0, winner.i0);
+            assert_eq!(plain.freq_hz.to_bits(), winner.freq_hz.to_bits());
+            assert_eq!(plain.score.to_bits(), winner.score.to_bits());
         }
     }
 }

@@ -474,6 +474,7 @@ where
         false,
         &AcceptAll,
         QsoFreq::Unknown,
+        false,
     )
 }
 
@@ -554,8 +555,17 @@ where
         skip_llr_nsym_max,
         &AcceptAll,
         QsoFreq::Unknown,
+        false,
     )
 }
+
+/// The least sync score at which FT4's second DT peak is decoded, before and after its
+/// refinement: WSJT-X's `syncmin` (`ft4_decode.f90:276`, `if(smax.lt.1.2) cycle`), which
+/// jtdx_contest asks of it too, on this crate's scale. Both read the same unit-RMS `cd0`
+/// (`ft4_decode.f90:228-229`), but `sync4d` averages each Costas block's products, 64 of them
+/// at every second sample (`ft4/sync4d.f90:48,64`, `fac = 1/(2*NSS)`), where
+/// [`super::sync2d`] sums all 128: a signal scores 128 times as much here, and 1.2 is 153.6.
+const FT4_RUNNER_UP_SYNC_MIN: f32 = 1.2 * 128.0;
 
 /// FT4's own SNR formula (`ft4_decode.f90:226,452-457`):
 ///
@@ -627,13 +637,28 @@ pub(crate) fn process_candidate_basic_ap<P: GenericPipelineProtocol, A: InfoAcce
     ap: &[(&[u8], &[u8], u8)],
     accept: &A,
     qso: QsoFreq,
+    // See `process_candidate_basic_impl`.
+    second_peak: bool,
 ) -> Option<DecodeResult>
 where
     P::Fec: BpPooledFec,
 {
     process_candidate_basic_impl::<P, A>(
-        cand, fft_cache, cfg, depth, strictness, known, eq_mode, sync_q_min, ap, None, false,
-        false, accept, qso,
+        cand,
+        fft_cache,
+        cfg,
+        depth,
+        strictness,
+        known,
+        eq_mode,
+        sync_q_min,
+        ap,
+        None,
+        false,
+        false,
+        accept,
+        qso,
+        second_peak,
     )
 }
 
@@ -1145,6 +1170,10 @@ fn process_candidate_basic_impl<P: GenericPipelineProtocol, A: InfoAccept>(
     // (`FecOpts::osd_snapshots`) and is the only place the heavy AP hypotheses
     // run ([`ap_hypothesis_allowed`]). `Unknown` for every caller that has no hint.
     qso: QsoFreq,
+    // jtdx_contest's second DT peak, FT4 only (`DecodeRequest::<Ft4>::second_peak`): when the
+    // decode at the winner of the Δt search gives nothing, the runner-up of its coarse sweep is
+    // refined and decoded as well, by belief propagation alone. `false` for every other caller.
+    second_peak: bool,
 ) -> Option<DecodeResult>
 where
     P::Fec: BpPooledFec,
@@ -1215,7 +1244,9 @@ where
     // candidate. Measured at 2 448 µs of the shift's 13 629 µs on a
     // CoreS3; see `freq_shift_cd0_into`.
     let mut shift_buf: Vec<Complex<f32>> = Vec::new();
-    let mut try_position = |freq_hz: f32, i0: i32, score: f32| -> Option<DecodeResult> {
+    // `bp_only`: belief propagation alone, without the OSD and the a-priori rungs: FT4's second
+    // DT peak.
+    let mut try_position = |freq_hz: f32, i0: i32, score: f32, bp_only: bool| {
         let df_hz = freq_hz - cand.freq_hz;
         super::sync2d::freq_shift_cd0_into(&cd0_base, df_hz, ds_rate, &mut shift_buf);
         let cd0 = &shift_buf[..];
@@ -1252,11 +1283,14 @@ where
             })
         };
         let ladder = LadderCtx {
-            depth,
+            depth: DecodeDepth {
+                osd: depth.osd && !bp_only,
+                ..depth
+            },
             strictness,
             known,
             cand_freq_hz: cand.freq_hz,
-            ap,
+            ap: if bp_only { &[] } else { ap },
             skip_snr,
             skip_llr_nsym_max,
             accept,
@@ -1304,10 +1338,17 @@ where
     //
     // Skipped entirely when `precomputed_refine` already carries this
     // candidate's refined position — see that parameter's doc comment.
+    let mut runner_up = None;
     let (freq_hz, i0, score) = if let Some(r) = precomputed_freq {
         r
     } else if P::ID == super::ProtocolId::Ft4 {
-        let s2 = super::sync2d::ft4_sync_search::<P>(&cd0_base, cand);
+        let s2 = if second_peak {
+            let (s2, r) = super::sync2d::ft4_sync_search_runner_up::<P>(&cd0_base, cand);
+            runner_up = r;
+            s2
+        } else {
+            super::sync2d::ft4_sync_search::<P>(&cd0_base, cand)
+        };
         (s2.freq_hz, s2.i0, s2.score)
     } else {
         let s2 = super::sync2d::fst4_sync_search::<P>(&cd0_base, cand);
@@ -1331,9 +1372,24 @@ where
         return None;
     }
 
-    let result = try_position(freq_hz, i0, score);
+    let result = try_position(freq_hz, i0, score, false);
     if result.is_some() {
         return result;
+    }
+
+    // jtdx_contest's second DT peak (`lib/ft4b.f90`, `iseg=4`, item 57): the winner gave
+    // nothing, so the runner-up of the coarse sweep is refined and decoded once more, where it
+    // and its refinement both reach WSJT-X's `syncmin` (`ft4_decode.f90:276`). By belief
+    // propagation alone: jtdx_contest runs its whole ladder there, as at its segments, but on
+    // off-air periods without signals the OSD and the a-priori rungs made false decodes here
+    // that the rest of the decode does not (`FORK.md`).
+    if let Some(r) = runner_up.filter(|r| r.score >= FT4_RUNNER_UP_SYNC_MIN) {
+        let s2 = super::sync2d::ft4_refine_runner_up::<P>(&cd0_base, cand.freq_hz, &r);
+        if s2.score >= FT4_RUNNER_UP_SYNC_MIN
+            && let Some(found) = try_position(s2.freq_hz, s2.i0, s2.score, true)
+        {
+            return Some(found);
+        }
     }
 
     // FST4 timing-jitter retry (issue #308): WSJT-X's `fst4_decode.f90`
@@ -1372,7 +1428,7 @@ where
     // FST4 only rather than assumed for FT4 too.
     if P::ID != super::ProtocolId::Ft4 && depth.jitter {
         for ioffset in [1i32, -1i32] {
-            if let Some(r) = try_position(freq_hz, i0 + ioffset, score) {
+            if let Some(r) = try_position(freq_hz, i0 + ioffset, score, false) {
                 return Some(r);
             }
         }
@@ -1635,6 +1691,7 @@ where
         &[],
         &AcceptAll,
         None,
+        false,
     );
     (results, fft_cache)
 }
@@ -1665,6 +1722,8 @@ pub(crate) fn decode_frame_budgeted<P: GenericPipelineProtocol, A: InfoAccept>(
     ap: &[(&[u8], &[u8], u8)],
     accept: &A,
     cand_band: Option<(f32, f32)>,
+    // See `process_candidate_basic_impl`.
+    second_peak: bool,
 ) -> (Vec<DecodeResult>, FftCache, BudgetReport)
 where
     P::Fec: BpPooledFec,
@@ -1687,6 +1746,7 @@ where
         ap,
         accept,
         cand_band,
+        second_peak,
     )
 }
 
@@ -1908,6 +1968,8 @@ fn decode_frame_impl<P: GenericPipelineProtocol, A: InfoAccept>(
     // `fst4_decode.f90:315-316`, `abs(fc0-(nfqso+1.5*baud)).gt.ntol`.
     // `None` everywhere else.
     cand_band: Option<(f32, f32)>,
+    // See `process_candidate_basic_impl`.
+    second_peak: bool,
 ) -> (Vec<DecodeResult>, FftCache, BudgetReport)
 where
     P::Fec: BpPooledFec,
@@ -2023,6 +2085,7 @@ where
                     ap,
                     accept,
                     qso_freq(cand.freq_hz, freq_hint),
+                    second_peak,
                 ) {
                     if let Some(cb) = on_result {
                         cb(&r);
@@ -2059,6 +2122,7 @@ where
                         ap,
                         accept,
                         qso_freq(cand.freq_hz, freq_hint),
+                        second_peak,
                     )?;
                     if let Some(cb) = on_result {
                         cb(&r);
@@ -2082,6 +2146,7 @@ where
                         ap,
                         accept,
                         qso_freq(cand.freq_hz, freq_hint),
+                        second_peak,
                     )?;
                     if let Some(cb) = on_result {
                         cb(&r);
@@ -2165,6 +2230,7 @@ where
                     false,
                     accept,
                     qso_freq(cand.freq_hz, freq_hint),
+                    false,
                 ) {
                     if let Some(cb) = on_result {
                         cb(&r);
@@ -2204,6 +2270,7 @@ where
                     false,
                     accept,
                     qso_freq(cand.freq_hz, freq_hint),
+                    false,
                 )?;
                 if let Some(cb) = on_result {
                     cb(&r);
@@ -2230,6 +2297,7 @@ where
                     false,
                     accept,
                     qso_freq(cand.freq_hz, freq_hint),
+                    false,
                 )?;
                 if let Some(cb) = on_result {
                     cb(&r);
@@ -2355,6 +2423,8 @@ pub(crate) fn decode_frame_subtract<P: GenericPipelineProtocol, A: InfoAccept>(
     // empty list until #553, so every SIC round dropped the blind CQ rung.
     ap: &[(&[u8], &[u8], u8)],
     accept: &A,
+    // See `process_candidate_basic_impl`.
+    second_peak: bool,
 ) -> (Vec<DecodeResult>, BudgetReport)
 where
     P::Fec: BpPooledFec,
@@ -2452,6 +2522,7 @@ where
                     false,
                     accept,
                     qso_freq(cand.freq_hz, freq_hint),
+                    second_peak,
                 )
             })
             .collect();
@@ -2479,6 +2550,7 @@ where
                     false,
                     accept,
                     qso_freq(cand.freq_hz, freq_hint),
+                    second_peak,
                 )
             })
             .collect();

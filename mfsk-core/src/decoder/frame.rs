@@ -361,6 +361,11 @@ pub struct Ft4Extras {
     /// [`SlotInput::list_budget`] stops the look. `None` (the default): nothing is looked for,
     /// as WSJT-X.
     pub repeat: Option<(Vec<DecodeResult>, crate::engine::list_repeat::ListRepeat)>,
+    /// When the decode at the winner of a candidate's Δt search gives nothing, decode at the
+    /// runner-up of its coarse sweep too, by belief propagation alone
+    /// (`DecodeRequest::<Ft4>::second_peak`, jtdx_contest's second DT peak). Off by default, as
+    /// WSJT-X and JTDX.
+    pub second_peak: bool,
 }
 
 /// FST4's library options.
@@ -1206,7 +1211,7 @@ impl Decodable for crate::Ft4 {
                     Ft4Strategy::SinglePass => req.single_pass(),
                     Ft4Strategy::SicRounds(n) => req.sic_rounds(n),
                 };
-                req = req.ap_hint(&ap);
+                req = req.ap_hint(&ap).second_peak(extras.second_peak);
                 let mut out = run(req, extras.filter);
                 if let Some((list, bounds)) = &extras.repeat {
                     let (taken, stopped) = crate::ft4::repeat::look(

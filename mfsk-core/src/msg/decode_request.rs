@@ -391,6 +391,7 @@ where
             &ap,
             &accept,
             cand_band,
+            req.second_peak,
         )
     };
     let precomputed = req.fft_cache.as_ref().map(FftCache::as_slice);
@@ -949,6 +950,11 @@ pub struct DecodeRequest<'a, P: FrameDecodable, Pol: MessagePolicy = DefaultPoli
     /// FT8 only: the caller's candidates (`Decoder::<Ft8>::decode_candidates`) in place of the coarse search's, in the single pass and in every round of a flat SIC. `None`: the search.
     #[cfg_attr(not(feature = "ft8"), allow(dead_code))]
     pub(crate) given_candidates: Option<&'a [crate::engine::sync::SyncCandidate]>,
+    /// FT4 only: when the decode at the winner of a candidate's Δt search gives nothing, decode
+    /// at the runner-up of its coarse sweep too, by belief propagation alone (jtdx_contest's
+    /// second DT peak). Set by `DecodeRequest::<Ft4>::second_peak`; off by default.
+    #[cfg_attr(not(feature = "ft4"), allow(dead_code))]
+    pub(crate) second_peak: bool,
     /// Set via [`DecodeRequest::on_result`] — see that method's doc
     /// comment for the delivery-order/dedup contract.
     pub(crate) on_result: Option<OnResultCallback<'a, P>>,
@@ -1009,6 +1015,7 @@ impl<'a, P: FrameDecodable> DecodeRequest<'a, P, DefaultPolicy> {
             list_budget: None,
             list_repeat: None,
             given_candidates: None,
+            second_peak: false,
             on_result: None,
             budget: None,
             policy: DefaultPolicy,
@@ -1336,6 +1343,7 @@ impl<'a, P: SupportsMessageFilter, Pol: MessagePolicy> DecodeRequest<'a, P, Pol>
             list_budget: self.list_budget,
             list_repeat: self.list_repeat,
             given_candidates: self.given_candidates,
+            second_peak: self.second_peak,
             on_result: self.on_result,
             budget: self.budget,
             policy,
