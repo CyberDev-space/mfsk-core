@@ -887,7 +887,8 @@ subtract at all. It gave fewer messages on every set. False decodes, on versions
 recordings that hold no signal, were the same with each of the four.
 
 FT4 is not changed. Its fine sync's grid is 1.5 ms (`NDOWN=18`): on 74 decodes of nine periods
-the best start lay within 1 ms of the DT (quartiles -0.25 and +0.5 ms), and what a decode
+the best start lay at the DT at the median (quartiles -0.25 and +0.5 ms; 60 of the 74 within
+1 ms), and what a decode
 subtracted at its DT left more than at that start was 32 dB under its own energy at the median,
 against FT8's 22.
 
