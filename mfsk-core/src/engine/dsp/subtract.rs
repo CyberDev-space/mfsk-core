@@ -417,6 +417,168 @@ pub fn subtract_tones_lpf<S: Pcm>(
     }
 }
 
+/// How far about a decode's start [`subtract_tones_lpf_matched`] looks for the start where the
+/// decoded waveform fits the audio best, and in what steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StartSearch {
+    /// Samples at [`SubtractCfg::sample_rate`] between two starts scored.
+    pub step: usize,
+    /// Starts scored on each side of the decode's own.
+    pub steps: usize,
+}
+
+/// [`subtract_tones_lpf`] at the start, near `dt_sec`, where the decoded waveform fits the audio
+/// best.
+///
+/// A decode's DT comes from its fine sync on the downsampled baseband and lies on that baseband's
+/// grid: 5 ms for FT8 (`ft8b.f90`'s `dt2`). The least-squares fit of the subtraction follows the
+/// slow changes of a signal's amplitude and phase, not a start that is off by a few milliseconds:
+/// FT8's tones are 6.25 Hz apart, so 2.5 ms off turns the highest tone 0.7 rad against the lowest,
+/// and every change of tone comes at the wrong sample. JTDX moves the start before it subtracts
+/// (`lib/ft8b.f90:1990-2005`, 2.2.159): it correlates the decoded waveform with the 200 Hz baseband
+/// symbol by symbol at the decode's start and 50 ms either side, sums the power of each symbol's
+/// correlation and puts a parabola through the three sums (`peakup`). This does the same on the
+/// audio itself, at `2 * search.steps + 1` starts `search.step` samples apart, with each symbol's
+/// correlation smoothed over its two neighbours as the low-pass of the subtraction smooths the
+/// amplitude it fits, and subtracts once, at the start found. Ties keep the decode's own start, so
+/// on silence nothing moves.
+///
+/// The cost beside [`subtract_tones_lpf`]'s is `2 * search.steps + 1` passes over the frame: the
+/// reference is built once, for the search and the subtraction both.
+#[allow(clippy::too_many_arguments)]
+pub fn subtract_tones_lpf_matched<S: Pcm>(
+    audio: &mut [S],
+    tones: &[u8],
+    freq_hz: f32,
+    dt_sec: f32,
+    cfg: &SubtractCfg,
+    lpf_half: usize,
+    endcorrection: bool,
+    search: StartSearch,
+) {
+    #[cfg(feature = "fft-rustfft")]
+    {
+        fft_lpf::subtract_tones_lpf_matched_fft(
+            audio,
+            tones,
+            freq_hz,
+            dt_sec,
+            cfg,
+            lpf_half,
+            endcorrection,
+            search,
+        );
+    }
+    #[cfg(not(feature = "fft-rustfft"))]
+    {
+        let _ = endcorrection;
+        let (cref_re, cref_im) = generate_iq(tones, freq_hz, cfg);
+        let dt = matched_start(audio, &cref_re, &cref_im, dt_sec, cfg, search);
+        subtract_tones_lpf_direct(audio, tones, freq_hz, dt, cfg, lpf_half);
+    }
+}
+
+/// The DT near `dt_sec` at which the reference `cref_re`/`cref_im` ([`generate_iq`]'s) fits `audio`
+/// best, for [`subtract_tones_lpf_matched`]: the start, among `2 * search.steps + 1` starts
+/// `search.step` samples apart, where the power of the audio's correlation with the reference,
+/// symbol by symbol and smoothed over neighbouring symbols, sums highest, moved between its
+/// neighbours by a parabola through the three.
+fn matched_start<S: Pcm>(
+    audio: &[S],
+    cref_re: &[f32],
+    cref_im: &[f32],
+    dt_sec: f32,
+    cfg: &SubtractCfg,
+    search: StartSearch,
+) -> f32 {
+    let nsps = cfg.samples_per_symbol;
+    let nsym = cref_re.len().min(cref_im.len()) / nsps.max(1);
+    if nsps == 0 || nsym == 0 || search.step == 0 || search.steps == 0 {
+        return dt_sec;
+    }
+    let start = cfg.frame_start(dt_sec);
+    let mut corr = vec![(0.0f32, 0.0f32); nsym];
+    let mut score = |offset: i64| -> f64 {
+        let at = start + offset;
+        for (k, c) in corr.iter_mut().enumerate() {
+            let (lo, hi) = ((k * nsps) as i64, ((k + 1) * nsps) as i64);
+            // Reference sample `i` meets audio sample `at + i`; none past either end of the audio.
+            let i_lo = (-at).clamp(lo, hi);
+            let i_hi = (audio.len() as i64 - at).clamp(lo, hi);
+            *c = if i_lo < i_hi {
+                let (i_lo, i_hi) = (i_lo as usize, i_hi as usize);
+                let a_lo = (at + i_lo as i64) as usize;
+                correlate(
+                    &audio[a_lo..a_lo + (i_hi - i_lo)],
+                    &cref_re[i_lo..i_hi],
+                    &cref_im[i_lo..i_hi],
+                )
+            } else {
+                (0.0, 0.0)
+            };
+        }
+        let mut sum = 0.0f64;
+        for k in 0..nsym {
+            let mut re = 0.5 * f64::from(corr[k].0);
+            let mut im = 0.5 * f64::from(corr[k].1);
+            for n in [k.wrapping_sub(1), k + 1] {
+                if let Some(&(r, i)) = corr.get(n) {
+                    re += 0.25 * f64::from(r);
+                    im += 0.25 * f64::from(i);
+                }
+            }
+            sum += re * re + im * im;
+        }
+        sum
+    };
+    let steps = search.steps as i64;
+    let scores: Vec<f64> = (-steps..=steps)
+        .map(|i| score(i * search.step as i64))
+        .collect();
+    let mut best = search.steps;
+    for (i, &v) in scores.iter().enumerate() {
+        if v > scores[best] {
+            best = i;
+        }
+    }
+    let mut offset = (best as i64 - steps) as f64;
+    if best > 0 && best + 1 < scores.len() {
+        // `peakup.f90`'s parabola, here through the best and its neighbours.
+        let (ym, y0, yp) = (scores[best - 1], scores[best], scores[best + 1]);
+        let c = (yp + ym - 2.0 * y0) / 2.0;
+        if c < 0.0 {
+            offset += (-(yp - ym) / 2.0 / (2.0 * c)).clamp(-0.5, 0.5);
+        }
+    }
+    dt_sec + (offset * search.step as f64 / f64::from(cfg.sample_rate)) as f32
+}
+
+/// `Σ x·conj(r)` over a stretch of audio and the reference beside it, all three of one length, in
+/// eight running sums so that it vectorises.
+fn correlate<S: Pcm>(x: &[S], re: &[f32], im: &[f32]) -> (f32, f32) {
+    const LANES: usize = 8;
+    let (xs, x_tail) = x.as_chunks::<LANES>();
+    let (rs, re_tail) = re.as_chunks::<LANES>();
+    let (is, im_tail) = im.as_chunks::<LANES>();
+    let mut acc_re = [0.0f32; LANES];
+    let mut acc_im = [0.0f32; LANES];
+    for ((x8, re8), im8) in xs.iter().zip(rs).zip(is) {
+        for l in 0..LANES {
+            let v = x8[l].load();
+            acc_re[l] += v * re8[l];
+            acc_im[l] -= v * im8[l];
+        }
+    }
+    let mut sum_re: f32 = acc_re.iter().sum();
+    let mut sum_im: f32 = acc_im.iter().sum();
+    for ((v, r), i) in x_tail.iter().zip(re_tail).zip(im_tail) {
+        let v = v.load();
+        sum_re += v * r;
+        sum_im -= v * i;
+    }
+    (sum_re, sum_im)
+}
+
 /// `subtractft8.f90`'s `lrefinedt=.true.` subtract: probes a small
 /// range of `dt` offsets around `dt_sec` and subtracts at whichever one
 /// leaves the least residual energy in the signal's own tone band,
@@ -857,6 +1019,37 @@ mod fft_lpf {
             tones,
             freq_hz,
             dt_sec,
+            cfg,
+            lpf_half,
+            endcorrection,
+            0,
+        );
+    }
+
+    /// [`super::subtract_tones_lpf_matched`]'s FFT backend: one reference for the search of the
+    /// start and the subtraction at it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn subtract_tones_lpf_matched_fft<S: Pcm>(
+        audio: &mut [S],
+        tones: &[u8],
+        freq_hz: f32,
+        dt_sec: f32,
+        cfg: &SubtractCfg,
+        lpf_half: usize,
+        endcorrection: bool,
+        search: super::StartSearch,
+    ) {
+        if is_degenerate(audio.len(), cfg.frame_len(tones.len()), lpf_half) {
+            return;
+        }
+        let (cref_re, cref_im) = generate_iq(tones, freq_hz, cfg);
+        let dt = super::matched_start(audio, &cref_re, &cref_im, dt_sec, cfg, search);
+        apply_with_reference(
+            audio,
+            &cref_re,
+            &cref_im,
+            tones.len(),
+            dt,
             cfg,
             lpf_half,
             endcorrection,
@@ -1585,6 +1778,30 @@ mod tests {
                 !(n..f).any(ok),
                 "n={n}: a smaller length than {f} qualifies"
             );
+        }
+    }
+
+    /// On silence every start scores the same, and the decode's own start is kept.
+    #[test]
+    fn matched_start_keeps_the_start_on_silence() {
+        let cfg = SubtractCfg {
+            sample_rate: 12_000.0,
+            tone_spacing_hz: 6.25,
+            samples_per_symbol: 1920,
+            base_offset_s: 0.5,
+            gfsk: Some(GfskParams {
+                bt: 2.0,
+                hmod: 1.0,
+                ramp_samples: 240,
+                frame_ramp: false,
+            }),
+        };
+        let tones: Vec<u8> = (0..79).map(|i| (i % 8) as u8).collect();
+        let (re, im) = generate_iq(&tones, 1000.0, &cfg);
+        let silence = vec![0i16; 180_000];
+        let search = StartSearch { step: 18, steps: 4 };
+        for dt in [-2.9f32, 0.3, 2.9] {
+            assert_eq!(matched_start(&silence, &re, &im, dt, &cfg, search), dt);
         }
     }
 

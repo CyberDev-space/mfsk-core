@@ -1098,7 +1098,7 @@ fn sic_inner_passes_with_cache<
             if crate::engine::pipeline::has_message77(known, &r)
                 || crate::engine::pipeline::has_message77(&all_results, &r)
             {
-                subtract_signal_lpf(residual, &r);
+                subtract_found(residual, &r, base_pass);
                 continue;
             }
             // `xsig` for the xsnr2 gate below — must run *before* the
@@ -1140,7 +1140,7 @@ fn sic_inner_passes_with_cache<
             // (`ft8_qso3_subtract_fix_check.rs`'s 18/18 with HA5WA,
             // the FT4 busy-band-fading synthetic 10/10) passes
             // identically or better with the single-shot call.
-            subtract_signal_lpf(residual, &r);
+            subtract_found(residual, &r, base_pass);
             // WSJT-X xsnr2 validity gate (issue #253 SNR-calibration
             // follow-up, 2026-08-10) — see `apply_wsjtx_xsnr2`'s doc
             // comment. Applied *before* `on_result` fires, matching the
@@ -1950,6 +1950,18 @@ impl<'a, Pol: MessagePolicy> DecodeRequest<'a, Ft8, Pol> {
         self
     }
 
+    /// The SIC passes subtract a decode at the start, near its DT, where its waveform fits the
+    /// audio best ([`subtract_signal_lpf_matched`](crate::ft8::subtract::subtract_signal_lpf_matched)),
+    /// in place of the DT itself, which lies on the fine sync's 5 ms grid. JTDX moves the start
+    /// before it subtracts (`lib/ft8b.f90:1990-2005`, JTDX 2.2.159); WSJT-X subtracts a decode at
+    /// its DT (`lib/ft8/ft8b.f90:465`). Taken by the SIC passes, not by the subtractions of a
+    /// checkpoint's early decodes, which WSJT-X's own refinement of the start makes
+    /// (`lib/ft8_decode.f90:135`, `:158`). Off by default.
+    pub fn subtract_matched(mut self, on: bool) -> Self {
+        self.subtract_matched = on;
+        self
+    }
+
     /// Fit the noise baseline the SNR is measured against over `low_hz..high_hz`, in place
     /// of the band that is searched.
     ///
@@ -2280,6 +2292,21 @@ fn base_pass_of<Pol: MessagePolicy>(req: &DecodeRequest<'_, Ft8, Pol>) -> PassCt
         )
         .search_as(req.search_cells, req.search_cq)
         .search_within(req.sync_lag_s.map(|s| (s * 1000.0).round() as u32))
+        .subtract_at(req.subtract_matched)
+}
+
+/// Take a decode out of the residual of a SIC pass: at the start where its waveform fits best
+/// when the request asks for it ([`PassCtx::subtract_matched`]), at its DT otherwise.
+fn subtract_found<S: crate::engine::dsp::subtract::Pcm>(
+    residual: &mut [S],
+    found: &DecodeResult,
+    ctx: PassCtx,
+) {
+    if ctx.subtract_matched {
+        crate::ft8::subtract::subtract_signal_lpf_matched(residual, found);
+    } else {
+        subtract_signal_lpf(residual, found);
+    }
 }
 
 /// The coarse search of pass `pass` (from 0) of `audio`: `sync8.f90`'s, on the spectrogram whose

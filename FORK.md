@@ -837,3 +837,93 @@ outer channel adds candidates to try.
 | `decoder::Ft8Extras::sync_lag` | the coarse search's window, `±` the seconds given, in place of the crate's ±2.5 s. `None` by default |
 | `msg::DecodeRequest::<Ft8>::sync_lag` | the same, for a caller of the request API |
 | `ft8::decode_block::coarse_sync_lag_dt_within` | `coarse_sync_lag_dt` that looks as far as the caller gives: past the crate's window, by the third channel, where a carrier's best is there |
+
+### The start a decode is subtracted at (`subtract_matched`)
+
+A decode's DT comes from its fine sync on the 200 Hz baseband and lies on that baseband's 5 ms
+grid (`ft8b.f90`: `xdt=(ibest-1)*dt2`). WSJT-X subtracts a decode at its DT
+(`lib/ft8/ft8b.f90:465`, `lrefinedt=.false.`), and so does the crate (`subtract_signal_lpf`).
+The least-squares fit of `subtractft8.f90` follows the slow changes of a signal's amplitude and
+phase, not a start that is off by a few milliseconds: FT8's tones are 6.25 Hz apart, so 2.5 ms
+turns the highest tone 0.7 rad against the lowest, and every change of tone is met at the wrong
+sample. A clean signal half-way between two points of the grid is left at -22 dB, where one on
+the grid is left at -39 dB. On the air it is the same: 324 decodes of eight off-air periods
+(four of `20m_busy` of `ft8_lib`, four of another receiver's 40 m), each subtracted at starts
+0.5 ms apart up to 10 ms either side of its DT, left the least energy over the signal's span at
+a start 2 ms after the DT at the median (quartiles 0 and 4.5 ms), in every part of the band and
+at every SNR. What a decode subtracted at its DT left more than at that start was 22 dB under
+the decode's own energy at the median. A strong signal is left above the noise, over the weaker
+ones beside it.
+
+JTDX moves the start before it subtracts (`lib/ft8b.f90:1990-2005`, 2.2.159): it correlates the
+decoded waveform with the 200 Hz baseband symbol by symbol at the decode's start and 50 ms
+either side, sums the power of each symbol's correlation and puts a parabola through the three
+sums (`peakup`).
+
+**What is done.** `ft8::subtract::subtract_signal_lpf_matched` subtracts a decode at the start,
+of nine 1.5 ms apart within 6 ms of its DT, where the power of the audio's correlation with the
+decoded waveform, symbol by symbol and smoothed over the neighbouring symbols as the low-pass of
+the subtraction smooths the amplitude it fits, sums highest, moved between its neighbours by a
+parabola through the three (`engine::dsp::subtract::subtract_tones_lpf_matched`, `StartSearch`).
+One reference serves the search and the subtraction. `Ft8Extras::subtract_matched`, or
+`DecodeRequest::<Ft8>::subtract_matched`, has the SIC passes subtract with it; the subtractions
+of a checkpoint's early decodes keep WSJT-X's own refinement of the start
+(`subtract_signal_lpf_refine_dt`, `lib/ft8_decode.f90:135`, `:158`). A caller that subtracts
+decodes itself calls the function.
+
+Two other ways were measured first, on the first quarter hour of each set of recordings below,
+by a caller that does subtractions of its own as well, in both:
+
+| A decode subtracted | FT8 messages | Time |
+|---|---|---|
+| at its DT | 10 851 | |
+| by WSJT-X's refinement of the start (`subtract_signal_lpf_refine_dt`) | 10 661 | +36 % |
+| at the best of five starts 3 ms apart, kept by the energy left, and a parabola | 10 946 | +42 % |
+| where the correlation is highest, as here | 10 946 | |
+
+WSJT-X's refinement subtracts at three starts 7.5 ms apart and puts a parabola through the
+power each leaves in the signal's band; where the vertex falls outside them it does not
+subtract at all. It gave fewer messages on every set. False decodes, on versions of the same
+recordings that hold no signal, were the same with each of the four.
+
+FT4 is not changed. Its fine sync's grid is 1.5 ms (`NDOWN=18`): on 74 decodes of nine periods
+the best start lay within 1 ms of the DT (quartiles -0.25 and +0.5 ms), and what a decode
+subtracted at its DT left more than at that start was 32 dB under its own energy at the median,
+against FT8's 22.
+
+**What a caller gets.** Measured on off-air recordings of FT8 cut into quarter hours, each
+quarter decoded by a caller that keeps one decoder over its consecutive periods, with the crate's
+wider window of lag (`sync_lag`, ±3.0 s), and subtracts decodes itself as well, at the start
+found in both (unique messages, of every pass together):
+
+| Recordings | at the DT | where it fits |
+|---|---|---|
+| 20 m, 362 periods | 17 119 | 17 360 |
+| 15 m, 268 | 3810 | 3825 |
+| 40 m, 38 | 1809 | 1829 |
+| 80 m, 32 | 571 | 571 |
+| 40 m, another day, 68 | 3654 | 3697 |
+| 20 m of another receiver, 38 | 1202 | 1209 |
+| all | 28 165 | 28 491 |
+
+The first decode of a period finds 169 messages more (27 163 to 27 332). 515 messages are new
+and 189 are no longer found, both weak (-19 dB at the median). 492 of the new ones come from a
+station heard in another period of the same recordings; of the 23 others, 17 have the look of a
+false decode (a grid outside the sender's country, a sender of no country, free text of 13
+characters, a contest's exchange), and so do 12 of those no longer found. False decodes, counted
+on 2418 versions of the recordings that hold no signal: the same 56 either way, line for line.
+A subtraction acts only where something was decoded, and those versions show little of what it
+changes.
+
+**Time.** On the 38 periods of the other receiver's 20 m, the first decode of a period took the
+same caller 0.52 to 0.56 s on average with decodes subtracted at their DT and 0.52 to 0.57 s
+with them subtracted where they fit, and its slowest period 0.63 to 0.71 s and 0.64 to 0.74 s;
+the whole decode of a period, 1.36 to 1.57 s and 1.28 to 1.51 s: the two measured in turn on
+the same free machine, in four states of a QSO and two rounds each.
+
+| Switch | What it adds |
+|---|---|
+| `decoder::Ft8Extras::subtract_matched` | the SIC passes subtract a decode at the start where its waveform fits best. Off by default |
+| `msg::DecodeRequest::<Ft8>::subtract_matched` | the same, for a caller of the request API |
+| `ft8::subtract::subtract_signal_lpf_matched` | `subtract_signal_lpf` at that start, for a caller's own subtractions |
+| `engine::dsp::subtract::subtract_tones_lpf_matched`, `StartSearch` | the same for any mode, with the starts it scores |

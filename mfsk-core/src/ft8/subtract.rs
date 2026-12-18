@@ -8,7 +8,8 @@
 
 use super::decode::DecodeResult;
 use crate::engine::dsp::subtract::{
-    GfskParams, SubtractCfg, subtract_tones_lpf, subtract_tones_lpf_refine_dt,
+    GfskParams, StartSearch, SubtractCfg, subtract_tones_lpf, subtract_tones_lpf_matched,
+    subtract_tones_lpf_refine_dt,
 };
 
 /// FT8 subtract configuration: 12 kHz sample rate, 6.25 Hz tone spacing,
@@ -83,6 +84,33 @@ pub fn subtract_signal_lpf_refine_dt<S: crate::engine::dsp::subtract::Pcm>(
         &FT8_CFG,
         2000,
         true,
+    );
+}
+
+/// Where [`subtract_signal_lpf_matched`] looks for the start: 1.5 ms apart, 6 ms either side of
+/// the decode's. A decode's start lies on the fine sync's 5 ms grid; on off-air recordings the
+/// start that left the least behind lay 2 ms after it at the median, and within 6 ms of it for
+/// nine strong decodes in ten.
+const FT8_START_SEARCH: StartSearch = StartSearch { step: 18, steps: 4 };
+
+/// [`subtract_signal_lpf`] at the start, near the decode's, where its waveform fits the audio
+/// best ([`subtract_tones_lpf_matched`]). A caller that does its own subtractions chooses it in
+/// place of [`subtract_signal_lpf`]; nothing in the crate calls it.
+pub fn subtract_signal_lpf_matched<S: crate::engine::dsp::subtract::Pcm>(
+    audio: &mut [S],
+    result: &DecodeResult,
+) {
+    let _stage = crate::ft8::stage_timing::scope(crate::ft8::stage_timing::Stage::Subtract);
+    let tones = crate::engine::tx::message_to_tones::<crate::ft8::Ft8>(result.message77());
+    subtract_tones_lpf_matched(
+        audio,
+        &tones,
+        result.freq_hz,
+        result.dt_sec,
+        &FT8_CFG,
+        2000,
+        true,
+        FT8_START_SEARCH,
     );
 }
 
@@ -241,5 +269,161 @@ mod tests {
         let found_weak = results.iter().any(|r| *r.message77() == msg_weak);
         assert!(found_strong, "strong signal not decoded");
         assert!(found_weak, "weak signal not decoded after subtract");
+    }
+
+    /// A strong FT8 signal over a little noise, `audio`, and the span of samples it occupies.
+    fn strong_signal(
+        msg: &[u8; 77],
+        freq_hz: f32,
+        dt_sec: f32,
+    ) -> (Vec<i16>, core::ops::Range<usize>) {
+        let itone = crate::engine::tx::message_to_tones::<crate::ft8::Ft8>(msg);
+        let pcm = crate::engine::tx::synthesize::<crate::ft8::Ft8>(&itone, 12_000, freq_hz, 1.0);
+        let start = ((0.5 + dt_sec) * 12_000.0).round() as i64;
+        let mut state = 0x2545_F491_4F6C_DD1Du64; // xorshift; sum of 12 uniforms ~ N(0, 1)
+        let mut gauss = move || {
+            let mut a = 0.0f32;
+            for _ in 0..12 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                a += (state >> 40) as f32 / (1u64 << 24) as f32;
+            }
+            a - 6.0
+        };
+        let mut audio = vec![0i16; 180_000];
+        for (i, a) in audio.iter_mut().enumerate() {
+            let j = i as i64 - start;
+            let sig = if (0..pcm.len() as i64).contains(&j) {
+                pcm[j as usize]
+            } else {
+                0.0
+            };
+            *a = (6000.0 * sig + 20.0 * gauss()).round() as i16;
+        }
+        let span = (start.max(0) as usize)..((start + pcm.len() as i64).clamp(0, 180_000) as usize);
+        (audio, span)
+    }
+
+    /// The energy left over `span` after `subtract` takes the decode out, dB against what was there.
+    fn left_db(
+        audio: &[i16],
+        span: &core::ops::Range<usize>,
+        subtract: impl Fn(&mut [i16]),
+    ) -> f64 {
+        let mut left = audio.to_vec();
+        subtract(&mut left);
+        let energy = |v: &[i16]| {
+            v[span.clone()]
+                .iter()
+                .map(|&x| f64::from(x) * f64::from(x))
+                .sum::<f64>()
+        };
+        10.0 * (energy(&left) / energy(audio)).log10()
+    }
+
+    /// The fine sync reports a start on its 5 ms grid. A strong signal half-way between two points
+    /// of it is left far above the noise by [`subtract_signal_lpf`], which subtracts at the start
+    /// reported; [`subtract_signal_lpf_matched`] finds the signal's start and takes it out as deep as
+    /// one on the grid (-39 dB, `decoded_signal_is_reported_and_subtracted_at_xdt`).
+    #[test]
+    fn matched_subtract_takes_out_a_signal_between_two_points_of_the_grid() {
+        use super::super::Ft8;
+        use crate::msg::decode_request::DecodeRequest;
+        use crate::msg::wsjt77::pack77_type1;
+
+        let msg = pack77_type1("CQ", "JA1ABC", "PM95").unwrap();
+        let (audio, span) = strong_signal(&msg, 1503.7, 0.3025);
+        let results = DecodeRequest::<Ft8>::new(&audio, 100.0, 3000.0, 1.0, 200)
+            .decode()
+            .results;
+        let r = results
+            .iter()
+            .find(|r| *r.message77() == msg)
+            .expect("a +40 dB signal must decode");
+        let plain = left_db(&audio, &span, |a| subtract_signal_lpf(a, r));
+        let matched = left_db(&audio, &span, |a| subtract_signal_lpf_matched(a, r));
+        assert!(
+            matched < -35.0,
+            "{matched:.1} dB left by the matched subtraction"
+        );
+        assert!(
+            plain > matched + 10.0,
+            "{plain:.1} dB left at the start reported, {matched:.1} dB matched"
+        );
+    }
+
+    /// A frame that starts before the audio (a DT under -0.5 s) or ends after it: the start is
+    /// found, and the part the audio holds taken out as deep as at the signal's own start (-31 dB,
+    /// the edge of the audio being where the low-pass of the fit has nothing on one side).
+    #[test]
+    fn matched_subtract_fits_a_frame_past_either_end_of_the_audio() {
+        use crate::msg::wsjt77::pack77_type1;
+
+        let msg = pack77_type1("CQ", "JA1ABC", "PM95").unwrap();
+        for dt in [-1.5f32, 2.9] {
+            let (audio, span) = strong_signal(&msg, 1503.7, dt);
+            let mut result = DecodeResult {
+                info: info91(msg),
+                freq_hz: 1503.7,
+                dt_sec: dt - 0.0025,
+                hard_errors: 0,
+                sync_score: 10.0,
+                pass: 0,
+                method: None,
+                sync_cv: 0.0,
+                quality: None,
+                snr_db: 0.0,
+            };
+            let plain = left_db(&audio, &span, |a| subtract_signal_lpf(a, &result));
+            let matched = left_db(&audio, &span, |a| subtract_signal_lpf_matched(a, &result));
+            result.dt_sec = dt;
+            let exact = left_db(&audio, &span, |a| subtract_signal_lpf(a, &result));
+            assert!(
+                (matched - exact).abs() < 1.0,
+                "DT {dt}: {matched:.1} dB left matched, {exact:.1} dB at the signal's own start"
+            );
+            assert!(
+                plain > matched + 5.0,
+                "DT {dt}: {plain:.1} dB left 2.5 ms early, {matched:.1} dB matched"
+            );
+        }
+    }
+
+    /// A strong signal half-way between two points of the fine sync's grid and a signal 43 dB
+    /// weaker (+7 dB in 2500 Hz) one tone above it, sent 0.3 s later. Subtracted at its DT, the
+    /// strong signal still hides the weak one from the SIC passes that follow; subtracted at the
+    /// start where it fits (`DecodeRequest::<Ft8>::subtract_matched`), it does not. Of the
+    /// amplitudes tried (2026-12-18), the weak signal was found from 120 up without the switch and
+    /// from 20 up with it.
+    #[test]
+    fn subtract_matched_uncovers_a_weak_signal_under_a_strong_one() {
+        use super::super::Ft8;
+        use crate::msg::decode_request::DecodeRequest;
+        use crate::msg::wsjt77::pack77_type1;
+
+        let strong = pack77_type1("CQ", "JA1ABC", "PM95").unwrap();
+        let weak = pack77_type1("W1AW", "JA1ABC", "FN31").unwrap();
+        let (mut audio, _) = strong_signal(&strong, 1500.0, 0.3025);
+        let itone = crate::engine::tx::message_to_tones::<Ft8>(&weak);
+        let pcm = crate::engine::tx::synthesize::<Ft8>(&itone, 12_000, 1506.0, 1.0);
+        let start = ((0.5 + 0.6) * 12_000.0f32).round() as usize;
+        for (a, &v) in audio[start..].iter_mut().zip(&pcm) {
+            *a = (f32::from(*a) + 40.0 * v).round() as i16;
+        }
+        let found = |matched: bool| -> (bool, bool) {
+            let results = DecodeRequest::<Ft8>::new(&audio, 1000.0, 2000.0, 1.0, 200)
+                .subtract_matched(matched)
+                .decode()
+                .results;
+            let has = |m: &[u8; 77]| results.iter().any(|r| *r.message77() == *m);
+            (has(&strong), has(&weak))
+        };
+        assert_eq!(
+            found(false),
+            (true, false),
+            "at the DT: the strong signal and not the weak one"
+        );
+        assert_eq!(found(true), (true, true), "where it fits: both");
     }
 }

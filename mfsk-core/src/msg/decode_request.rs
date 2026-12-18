@@ -942,6 +942,10 @@ pub struct DecodeRequest<'a, P: FrameDecodable, Pol: MessagePolicy = DefaultPoli
     /// crate's. Set by `DecodeRequest::<Ft8>::sync_lag`; `None` by default.
     #[cfg_attr(not(feature = "ft8"), allow(dead_code))]
     pub(crate) sync_lag_s: Option<f32>,
+    /// FT8 only: whether the SIC passes subtract a decode at the start where its waveform fits
+    /// best. Set by `DecodeRequest::<Ft8>::subtract_matched`; off by default.
+    #[cfg_attr(not(feature = "ft8"), allow(dead_code))]
+    pub(crate) subtract_matched: bool,
     /// FT8 only: the budget of the a7 and a8 list decoders. Set by
     /// `DecodeRequest::<Ft8>::list_budget`; `None`, the default: they ask nothing.
     #[cfg_attr(not(feature = "ft8"), allow(dead_code))]
@@ -1017,6 +1021,7 @@ impl<'a, P: FrameDecodable> DecodeRequest<'a, P, DefaultPolicy> {
             search_cells: crate::engine::search_cells::SearchCells::Power,
             search_cq: false,
             sync_lag_s: None,
+            subtract_matched: false,
             list_budget: None,
             list_repeat: None,
             given_candidates: None,
@@ -1346,6 +1351,7 @@ impl<'a, P: SupportsMessageFilter, Pol: MessagePolicy> DecodeRequest<'a, P, Pol>
             search_cells: self.search_cells,
             search_cq: self.search_cq,
             sync_lag_s: self.sync_lag_s,
+            subtract_matched: self.subtract_matched,
             list_budget: self.list_budget,
             list_repeat: self.list_repeat,
             given_candidates: self.given_candidates,

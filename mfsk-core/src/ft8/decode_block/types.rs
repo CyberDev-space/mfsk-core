@@ -406,6 +406,10 @@ pub(in crate::ft8) struct PassCtx {
     /// (`DecodeRequest::<Ft8>::sync_lag`). `None` everywhere else: the crate's, WSJT-X's ±2.5 s
     /// (`sync8.f90`'s `JZ=62`). Milliseconds, for the context to stay `Eq`.
     pub sync_lag_ms: Option<u32>,
+    /// Whether the SIC passes subtract a decode at the start where its waveform fits best
+    /// (`ft8::subtract::subtract_signal_lpf_matched`; `DecodeRequest::<Ft8>::subtract_matched`).
+    /// Off everywhere else: at the decode's own start, as `ft8b.f90`.
+    pub subtract_matched: bool,
     /// Whether the faithful ladder's AP step ([`ladder_ap`](Self::ladder_ap)) tries the light
     /// hypotheses: those that lock fewer bits than MyCall and DxCall together
     /// (`engine::pipeline::HEAVY_AP_LOCKED_BITS`) and so are tried across the band, not only near
@@ -501,6 +505,7 @@ impl PassCtx {
         search_cells: crate::engine::search_cells::SearchCells::Power,
         search_cq: false,
         sync_lag_ms: None,
+        subtract_matched: false,
         ladder_light_ap: true,
         ap: true,
         skip_d: false,
@@ -627,6 +632,14 @@ impl PassCtx {
     pub(in crate::ft8) const fn search_within(self, sync_lag_ms: Option<u32>) -> PassCtx {
         PassCtx {
             sync_lag_ms,
+            ..self
+        }
+    }
+
+    /// This context with the start a decode is subtracted at ([`subtract_matched`](Self::subtract_matched)).
+    pub(in crate::ft8) const fn subtract_at(self, subtract_matched: bool) -> PassCtx {
+        PassCtx {
+            subtract_matched,
             ..self
         }
     }

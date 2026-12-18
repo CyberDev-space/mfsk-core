@@ -317,6 +317,10 @@ pub struct Ft8Extras {
     /// (`DecodeRequest::<Ft8>::sync_lag`): JTDX keeps a signal as late as +3.0 s. `None` (the
     /// default): the crate's window, as WSJT-X. Not for the sniper.
     pub sync_lag: Option<f32>,
+    /// Whether the SIC passes subtract a decode at the start, near its DT, where its waveform
+    /// fits the audio best (`DecodeRequest::<Ft8>::subtract_matched`), as JTDX moves the start
+    /// before it subtracts. Off by default: at the DT, as WSJT-X. Not for the sniper.
+    pub subtract_matched: bool,
     /// WSJT-X's a7 list decoder (`ft8_a7.f90`), fed by the decoder's own
     /// decodes of period `n - 2`.
     pub a7: bool,
@@ -1097,6 +1101,7 @@ fn ft8_decode(
             if let Some(seconds) = extras.sync_lag {
                 req = req.sync_lag(seconds);
             }
+            req = req.subtract_matched(extras.subtract_matched);
             req.wsjtx_low_depth = s.low_depth;
             req.given_candidates = given.map(|g| g.0);
             if let Some(g) = given {
