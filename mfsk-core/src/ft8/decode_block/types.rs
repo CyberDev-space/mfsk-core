@@ -406,6 +406,13 @@ pub(in crate::ft8) struct PassCtx {
     /// (`DecodeRequest::<Ft8>::sync_lag`). `None` everywhere else: the crate's, WSJT-X's ±2.5 s
     /// (`sync8.f90`'s `JZ=62`). Milliseconds, for the context to stay `Eq`.
     pub sync_lag_ms: Option<u32>,
+    /// Whether the faithful ladder's AP step ([`ladder_ap`](Self::ladder_ap)) tries the light
+    /// hypotheses: those that lock fewer bits than MyCall and DxCall together
+    /// (`engine::pipeline::HEAVY_AP_LOCKED_BITS`) and so are tried across the band, not only near
+    /// the QSO frequency. They are the blind `CQ` (WSJT-X's `iaptype` 1, pass 12) and MyCall alone
+    /// (`iaptype` 2, pass 5). Everywhere but for a candidate past the crate's window of lag, which
+    /// only a wider [`sync_lag_ms`](Self::sync_lag_ms) finds ([`Self::past_window`]).
+    pub ladder_light_ap: bool,
     /// Whether the AP passes may run. `ft8_decode.f90` sets `npasses=5`
     /// (blind passes only) while `nzhsym < 50`, i.e. in the early
     /// checkpoint; the final one and everything without a checkpoint
@@ -494,6 +501,7 @@ impl PassCtx {
         search_cells: crate::engine::search_cells::SearchCells::Power,
         search_cq: false,
         sync_lag_ms: None,
+        ladder_light_ap: true,
         ap: true,
         skip_d: false,
         osd_seeds: OsdSeeds::Faithful,
@@ -626,6 +634,25 @@ impl PassCtx {
     /// The coarse search's window of lag in seconds, when the caller gave one.
     pub(in crate::ft8) fn sync_lag_s(self) -> Option<f32> {
         self.sync_lag_ms.map(|ms| ms as f32 / 1000.0)
+    }
+
+    /// This context for a candidate the coarse search reports at `dt_sec`: without the light
+    /// hypotheses of the AP step ([`ladder_light_ap`](Self::ladder_light_ap)) when the search looked
+    /// further than the crate's window and the candidate lies past it. A station whose clock is off
+    /// by that much is rare, and a light hypothesis is tried on every candidate of the band: measured
+    /// on off-air recordings and on versions of them that hold no signal, the blind `CQ` gave a false
+    /// decode past the window for every five real ones it gave there (one for every forty inside
+    /// it), and MyCall alone, told a QSO, one false decode there and no real one. The hypotheses
+    /// tried near the QSO frequency only, and the search for the DX call, stay.
+    pub(in crate::ft8) fn past_window(self, dt_sec: f32) -> PassCtx {
+        if self.sync_lag_ms.is_some() && super::coarse_sync::past_crate_window(dt_sec) {
+            PassCtx {
+                ladder_light_ap: false,
+                ..self
+            }
+        } else {
+            self
+        }
     }
 
     /// The band `sbase` is fitted over in a decode of `freq_min..freq_max`: the caller's

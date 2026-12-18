@@ -91,20 +91,6 @@ pub fn coarse_sync_lag_dt(
     sync_min: f32,
     max_cand: usize,
 ) -> Vec<SyncCandidate> {
-    coarse_sync_lag_dt_within(spec, freq_min, freq_max, sync_min, max_cand, None)
-}
-
-/// [`coarse_sync_lag_dt`] over a window of `±sync_lag_s` seconds of lag when it is given, in place of the crate's
-/// (`SYNC_LAG_S_DEFAULT`, WSJT-X's ±2.5 s): the window of `DecodeRequest::<Ft8>::sync_lag`. `None` is
-/// [`coarse_sync_lag_dt`] itself.
-pub fn coarse_sync_lag_dt_within(
-    spec: &Spectrogram,
-    freq_min: f32,
-    freq_max: f32,
-    sync_min: f32,
-    max_cand: usize,
-    sync_lag_s: Option<f32>,
-) -> Vec<SyncCandidate> {
     let _stage = crate::ft8::stage_timing::scope(crate::ft8::stage_timing::Stage::CoarseSync);
     coarse_sync_inner(
         spec,
@@ -113,10 +99,44 @@ pub fn coarse_sync_lag_dt_within(
         sync_min,
         max_cand,
         None,
-        sync_lag_s,
+        None,
         PartialBlock2::Score,
         true,
     )
+}
+
+/// [`coarse_sync_lag_dt`] that looks `±sync_lag_s` seconds of lag when it is given, the search of
+/// `DecodeRequest::<Ft8>::sync_lag`. Where that is wider than the crate's window (`SYNC_LAG_S_DEFAULT`, WSJT-X's
+/// ±2.5 s), the search inside the crate's window is [`coarse_sync_lag_dt`]'s, bit for bit, and a third channel
+/// beside `sync8.f90`'s two adds a carrier's best lag past it where that beats the carrier's best inside, measured
+/// against the secondary channel's floor: the lags past the window only add candidates. Narrower, it is the plain
+/// search over that window. `None` is [`coarse_sync_lag_dt`] itself.
+pub fn coarse_sync_lag_dt_within(
+    spec: &Spectrogram,
+    freq_min: f32,
+    freq_max: f32,
+    sync_min: f32,
+    max_cand: usize,
+    sync_lag_s: Option<f32>,
+) -> Vec<SyncCandidate> {
+    let Some(wider_s) = sync_lag_s else {
+        return coarse_sync_lag_dt(spec, freq_min, freq_max, sync_min, max_cand);
+    };
+    let _stage = crate::ft8::stage_timing::scope(crate::ft8::stage_timing::Stage::CoarseSync);
+    let Some(g) = sync_grid_wider(spec.n_time, spec.n_freq, freq_min, freq_max, wider_s) else {
+        return Vec::new();
+    };
+    let peaks = score_carriers(
+        spec,
+        g.ia,
+        g.ib,
+        &g,
+        None,
+        PartialBlock2::Score,
+        false,
+        spec.n_time,
+    );
+    select_candidates(&peaks, &g, sync_min, max_cand, true)
 }
 
 /// [`coarse_sync`] with an explicit ±lag search window in seconds,
@@ -581,6 +601,9 @@ struct SyncGrid {
     tstep: f32,
     jstrt: i32,
     jz: i32,
+    /// The secondary channel's half-window: `jz`, except in a search that looks further than the crate's window
+    /// ([`sync_grid_wider`]), where it stays the crate's and the lags past it are the outer channel's.
+    jz_in: i32,
     tone_step_bins: f32,
     ia: usize,
     ib: usize,
@@ -642,11 +665,55 @@ fn sync_grid(
         tstep,
         jstrt,
         jz,
+        jz_in: jz,
         tone_step_bins,
         ia,
         ib,
         max_tone_off,
     })
+}
+
+/// Whether a candidate a search reports at `dt_sec` (`(lag - 0.5) * tstep`, as [`coarse_sync_lag_dt`] reports it)
+/// lies past the crate's window of lag: one that only a search that looks further ([`coarse_sync_lag_dt_within`])
+/// finds, by its third channel.
+pub(in crate::ft8) fn past_crate_window(dt_sec: f32) -> bool {
+    let tstep = NSTEP as f32 / SAMPLE_RATE_HZ;
+    // `sync_grid`'s `jz`
+    #[cfg(not(feature = "nstep-half"))]
+    let jz = (sync_lag_s() / tstep) as i32;
+    #[cfg(feature = "nstep-half")]
+    let jz = (sync_lag_s() / tstep).round() as i32;
+    (dt_sec / tstep + 0.5).round().abs() as i32 > jz
+}
+
+/// [`sync_grid`] for a search that looks `±wider_s` seconds: where that is wider than the crate's window, the
+/// secondary channel keeps the crate's window (`jz_in`), and the lags past it on either side are searched apart, as
+/// the outer channel of [`score_carriers`]. Narrower, it is the plain window of [`sync_grid`].
+fn sync_grid_wider(
+    n_time: usize,
+    spec_n_freq: usize,
+    freq_min: f32,
+    freq_max: f32,
+    wider_s: f32,
+) -> Option<SyncGrid> {
+    let inner = sync_grid(n_time, spec_n_freq, freq_min, freq_max, None)?;
+    let mut g = sync_grid(n_time, spec_n_freq, freq_min, freq_max, Some(wider_s))?;
+    g.jz_in = inner.jz.min(g.jz);
+    Some(g)
+}
+
+/// The outer channel of a carrier's scores (`sync_row`, lag `l` at `l + jz`): its best lag past `±jz_in`, first
+/// maximum wins; `(f32::NEG_INFINITY, jz_in + 1)` where there is none.
+fn outer_peak(sync_row: &[f32], jz: i32, jz_in: i32) -> (f32, i32) {
+    let (mut best, mut best_lag) = (f32::NEG_INFINITY, jz_in + 1);
+    for lag in (-jz..-jz_in).chain(jz_in + 1..=jz) {
+        let v = sync_row[(lag + jz) as usize];
+        if v > best {
+            best = v;
+            best_lag = lag;
+        }
+    }
+    (best, best_lag)
 }
 
 /// What the score loop keeps of each carrier: its best lag in the fixed `±MLAG` window (primary) and in
@@ -664,6 +731,12 @@ struct CarrierPeaks {
     /// (`score_carriers`' `hard_sync`).
     nsync_primary: Vec<u8>,
     nsync_secondary: Vec<u8>,
+    /// The outer channel: each carrier's best lag past the secondary channel's window, in a search that looks
+    /// further than the crate's window ([`sync_grid_wider`]); empty everywhere else.
+    red_outer: Vec<f32>,
+    jpeak_outer: Vec<i32>,
+    quanta_outer: Vec<f32>,
+    nsync_outer: Vec<u8>,
 }
 
 impl CarrierPeaks {
@@ -676,6 +749,10 @@ impl CarrierPeaks {
         self.quanta_secondary.append(&mut o.quanta_secondary);
         self.nsync_primary.append(&mut o.nsync_primary);
         self.nsync_secondary.append(&mut o.nsync_secondary);
+        self.red_outer.append(&mut o.red_outer);
+        self.jpeak_outer.append(&mut o.jpeak_outer);
+        self.quanta_outer.append(&mut o.quanta_outer);
+        self.nsync_outer.append(&mut o.nsync_outer);
     }
 }
 
@@ -803,6 +880,13 @@ fn score_carriers(
     let mut quanta_secondary = vec![0.0f32; n_freq];
     let mut nsync_primary: Vec<u8> = Vec::new();
     let mut nsync_secondary: Vec<u8> = Vec::new();
+    let jz_in = g.jz_in;
+    let outer = jz > jz_in;
+    let n_outer = if outer { n_freq } else { 0 };
+    let mut red_outer = vec![f32::NEG_INFINITY; n_outer];
+    let mut jpeak_outer = vec![0i32; n_outer];
+    let mut quanta_outer = vec![0.0f32; n_outer];
+    let mut nsync_outer: Vec<u8> = Vec::new();
     let ratio_eps = ratio_eps();
 
     // **Single-bin tone gather**. NFFT=3840 → tone_step_bins = 2.0
@@ -1037,15 +1121,16 @@ fn score_carriers(
             sync_row[idx(lag)] = sync_all.max(sync_tail);
         }
 
-        // This carrier's peaks: `-MLAG..=MLAG` (primary) and the whole window (secondary), first maximum
-        // wins; then the parabola on each peak's neighbours (this crate's; `sync8.f90` has none).
+        // This carrier's peaks: `-MLAG..=MLAG` (primary) and the whole window (secondary; the crate's window
+        // where the search looks further, the lags past it being the outer channel's), first maximum wins;
+        // then the parabola on each peak's neighbours (this crate's; `sync8.f90` has none).
         let mut best_p = f32::NEG_INFINITY;
         let mut lag_p = -primary_half;
         let mut best_s = f32::NEG_INFINITY;
-        let mut lag_s = -jz;
+        let mut lag_s = -jz_in;
         for lag in -jz..=jz {
             let v = sync_row[idx(lag)];
-            if v > best_s {
+            if lag.abs() <= jz_in && v > best_s {
                 best_s = v;
                 lag_s = lag;
             }
@@ -1054,8 +1139,10 @@ fn score_carriers(
                 lag_p = lag;
             }
         }
-        let quanta_at = |lag: i32| -> f32 {
-            if lag > -jz && lag < jz {
+        // within the window the peak was searched in (`jz_in` for the secondary channel's, so that its parabola is
+        // the same where the search looks further)
+        let quanta_at = |lag: i32, bound: i32| -> f32 {
+            if lag > -bound && lag < bound {
                 let y_lo = sync_row[idx(lag - 1)];
                 let y_mi = sync_row[idx(lag)];
                 let y_hi = sync_row[idx(lag + 1)];
@@ -1071,10 +1158,16 @@ fn score_carriers(
         };
         red_primary[fi] = best_p;
         jpeak_primary[fi] = lag_p;
-        quanta_primary[fi] = quanta_at(lag_p);
+        quanta_primary[fi] = quanta_at(lag_p, jz);
         red_secondary[fi] = best_s;
         jpeak_secondary[fi] = lag_s;
-        quanta_secondary[fi] = quanta_at(lag_s);
+        quanta_secondary[fi] = quanta_at(lag_s, jz_in);
+        if outer {
+            let (best_o, lag_o) = outer_peak(&sync_row, jz, jz_in);
+            red_outer[fi] = best_o;
+            jpeak_outer[fi] = lag_o;
+            quanta_outer[fi] = quanta_at(lag_o, jz);
+        }
         if hard_sync {
             // the candidate's start as `select_candidates` reports it: `(lag + parabola - 0.5) * tstep`
             let at = |lag: i32, q: f32| {
@@ -1093,6 +1186,9 @@ fn score_carriers(
             } else {
                 at(lag_s, quanta_secondary[fi])
             });
+            if outer {
+                nsync_outer.push(at(jpeak_outer[fi], quanta_outer[fi]));
+            }
         }
     }
     CarrierPeaks {
@@ -1104,6 +1200,10 @@ fn score_carriers(
         quanta_secondary,
         nsync_primary,
         nsync_secondary,
+        red_outer,
+        jpeak_outer,
+        quanta_outer,
+        nsync_outer,
     }
 }
 
@@ -1139,6 +1239,7 @@ fn select_candidates_with_sync(
         };
         v.get(fi).copied().unwrap_or(0)
     };
+    let nsync_outer_at = |fi: usize| -> u8 { p.nsync_outer.get(fi).copied().unwrap_or(0) };
     let (df, tstep, ia) = (g.df, g.tstep, g.ia);
     let (red_primary, jpeak_primary, quanta_primary) =
         (&p.red_primary, &p.jpeak_primary, &p.quanta_primary);
@@ -1194,6 +1295,27 @@ fn select_candidates_with_sync(
                     },
                     (lag_s as f32 - 0.5) * tstep,
                     nsync_at(fi, false),
+                ));
+            }
+        }
+
+        // The outer channel, in a search that looks further than the crate's window: a carrier's best past the
+        // window where it beats the carrier's best inside, as a secondary channel over the whole window would take
+        // it, but beside the secondary channel's candidate and not in its place; measured against that channel's
+        // floor. What the search finds inside the window is then what it finds without looking further, bit for
+        // bit, and the lags past it only add.
+        if let (Some(&red_o), Some(&lag_o)) = (p.red_outer.get(fi), p.jpeak_outer.get(fi)) {
+            let norm_o = red_o / base_secondary;
+            if red_o > red_secondary[fi] && norm_o.is_finite() && norm_o >= sync_min {
+                let dt_lag = lag_o as f32 + p.quanta_outer[fi];
+                cands.push((
+                    SyncCandidate {
+                        freq_hz,
+                        dt_sec: (dt_lag - 0.5) * tstep,
+                        score: norm_o,
+                    },
+                    (lag_o as f32 - 0.5) * tstep,
+                    nsync_outer_at(fi),
                 ));
             }
         }
@@ -1832,6 +1954,38 @@ mod tests {
             spec_hard_sync(&partial, bin0, 0.0, tstep, n_time),
             16,
             "the zero rows read as tone 0"
+        );
+    }
+
+    /// The crate's window ends at lag ±62 (DT -2.50 to +2.46 s), and only a candidate past it,
+    /// which a wider search finds, goes without the light AP hypotheses.
+    #[cfg(not(feature = "nstep-half"))]
+    #[test]
+    fn a_candidate_past_the_crates_window_is_tried_without_the_light_ap_only_in_a_wider_search() {
+        use super::super::types::PassCtx;
+        use super::past_crate_window;
+        // the crate's window, lags -62..=62: DT -2.50 to +2.46 s, 40 ms a lag
+        for (dt, past) in [
+            (2.46, false),
+            (2.50, true),
+            (-2.50, false),
+            (-2.54, true),
+            (0.0, false),
+        ] {
+            assert_eq!(past_crate_window(dt), past, "DT {dt} s");
+        }
+        let wider = PassCtx::FIRST.search_within(Some(3000));
+        assert!(
+            !wider.past_window(2.7).ladder_light_ap,
+            "past the window, in a wider search"
+        );
+        assert!(
+            wider.past_window(2.46).ladder_light_ap,
+            "on the edge of the window"
+        );
+        assert!(
+            PassCtx::FIRST.past_window(2.7).ladder_light_ap,
+            "the crate's search"
         );
     }
 }

@@ -25,7 +25,7 @@ use num_traits::Float;
 use super::super::super::params::{COSTAS, COSTAS_POS};
 use super::super::spectrogram::Spectrogram;
 use super::super::types::{NSSY, ratio_eps};
-use super::{CarrierPeaks, SyncGrid, select_candidates, sync_grid};
+use super::{CarrierPeaks, SyncGrid, outer_peak, select_candidates, sync_grid, sync_grid_wider};
 use crate::engine::sync::SyncCandidate;
 
 /// `score_carriers`' `MLAG`: the half-window of the primary channel, in rows.
@@ -58,7 +58,11 @@ pub(crate) fn coarse_sync_cq_lag_dt(
     sync_lag_s: Option<f32>,
 ) -> Vec<SyncCandidate> {
     let _stage = crate::ft8::stage_timing::scope(crate::ft8::stage_timing::Stage::CoarseSync);
-    let Some(g) = sync_grid(spec.n_time, spec.n_freq, freq_min, freq_max, sync_lag_s) else {
+    let g = match sync_lag_s {
+        Some(wider_s) => sync_grid_wider(spec.n_time, spec.n_freq, freq_min, freq_max, wider_s),
+        None => sync_grid(spec.n_time, spec.n_freq, freq_min, freq_max, None),
+    };
+    let Some(g) = g else {
         return Vec::new();
     };
     select_candidates(&score_carriers_cq(spec, &g), &g, sync_min, max_cand, true)
@@ -116,11 +120,12 @@ fn score_carriers_cq(spec: &Spectrogram, g: &SyncGrid) -> CarrierPeaks {
                 .max(ratio(tb + tcq, t0b + t0cq));
         }
         // the channels as `score_carriers` takes them, first maximum wins
+        let jz_in = g.jz_in;
         let (mut best_p, mut lag_p, mut best_s, mut lag_s) =
-            (f32::NEG_INFINITY, -primary_half, f32::NEG_INFINITY, -jz);
+            (f32::NEG_INFINITY, -primary_half, f32::NEG_INFINITY, -jz_in);
         for lag in -jz..=jz {
             let v = sync_row[(lag + jz) as usize];
-            if v > best_s {
+            if lag.abs() <= jz_in && v > best_s {
                 best_s = v;
                 lag_s = lag;
             }
@@ -129,8 +134,9 @@ fn score_carriers_cq(spec: &Spectrogram, g: &SyncGrid) -> CarrierPeaks {
                 lag_p = lag;
             }
         }
-        let quanta_at = |lag: i32| -> f32 {
-            if lag > -jz && lag < jz {
+        // within the window the peak was searched in, as `score_carriers`
+        let quanta_at = |lag: i32, bound: i32| -> f32 {
+            if lag > -bound && lag < bound {
                 let y_lo = sync_row[(lag - 1 + jz) as usize];
                 let y_mi = sync_row[(lag + jz) as usize];
                 let y_hi = sync_row[(lag + 1 + jz) as usize];
@@ -146,10 +152,16 @@ fn score_carriers_cq(spec: &Spectrogram, g: &SyncGrid) -> CarrierPeaks {
         };
         peaks.red_primary.push(best_p);
         peaks.jpeak_primary.push(lag_p);
-        peaks.quanta_primary.push(quanta_at(lag_p));
+        peaks.quanta_primary.push(quanta_at(lag_p, jz));
         peaks.red_secondary.push(best_s);
         peaks.jpeak_secondary.push(lag_s);
-        peaks.quanta_secondary.push(quanta_at(lag_s));
+        peaks.quanta_secondary.push(quanta_at(lag_s, jz_in));
+        if jz > jz_in {
+            let (best_o, lag_o) = outer_peak(&sync_row, jz, jz_in);
+            peaks.red_outer.push(best_o);
+            peaks.jpeak_outer.push(lag_o);
+            peaks.quanta_outer.push(quanta_at(lag_o, jz));
+        }
     }
     peaks
 }
@@ -158,7 +170,7 @@ fn score_carriers_cq(spec: &Spectrogram, g: &SyncGrid) -> CarrierPeaks {
 mod tests {
     use super::super::super::spectrogram::compute_spectrogram;
     use super::super::super::synth_period::{SIGS, Sig, period, period_of_symbols};
-    use super::super::coarse_sync_lag_dt;
+    use super::super::{coarse_sync_lag_dt, coarse_sync_lag_dt_within};
     use super::*;
 
     #[test]
@@ -186,6 +198,74 @@ mod tests {
                 .take(20)
                 .any(|c| (c.freq_hz - f0).abs() <= 3.2 && (c.dt_sec - dt).abs() <= 0.065);
             assert!(near, "nothing at {f0} Hz, {dt} s");
+        }
+    }
+
+    #[test]
+    fn a_wider_window_adds_the_late_signal_and_changes_nothing_inside_the_crates() {
+        // the four signals of `SIGS` and a fifth from a station whose clock is late by 2.75 s
+        let mut sigs = SIGS.to_vec();
+        sigs.push(("CQ", "G4ABC", "IO91", 1800.0, 2.75, 900));
+        let spec = compute_spectrogram(&period(&sigs, 2500.0, 5), 3000.0);
+        // the crate's window, in lags
+        let edge = sync_grid(spec.n_time, spec.n_freq, 200.0, 3000.0, None)
+            .expect("a grid")
+            .jz;
+        let late = |c: &&SyncCandidate| {
+            (c.freq_hz - 1800.0).abs() <= 3.2 && (c.dt_sec - 2.75).abs() <= 0.065
+        };
+        for cq in [false, true] {
+            let what = if cq {
+                "with a CQ's symbols"
+            } else {
+                "Costas arrays"
+            };
+            let search = |lag: Option<f32>| {
+                if cq {
+                    coarse_sync_cq_lag_dt(&spec, 200.0, 3000.0, 1.3, 1000, lag)
+                } else {
+                    coarse_sync_lag_dt_within(&spec, 200.0, 3000.0, 1.3, 1000, lag)
+                }
+            };
+            let (inside, wider) = (search(None), search(Some(3.0)));
+            assert!(
+                !inside.iter().any(|c| late(&c)),
+                "{what}: found past the crate's window"
+            );
+            assert!(
+                wider.iter().any(|c| late(&c)),
+                "{what}: not found in a wider window"
+            );
+            // the candidate type has no equality: its fields, bit for bit; and the lag of its DT, `(lag - 0.5) * tstep`
+            let key =
+                |c: &SyncCandidate| (c.freq_hz.to_bits(), c.dt_sec.to_bits(), c.score.to_bits());
+            let lag = |c: &SyncCandidate| (c.dt_sec / 0.04 + 0.5).round() as i32;
+            let (keys_in, keys_wide): (Vec<_>, Vec<_>) = (
+                inside.iter().map(key).collect(),
+                wider.iter().map(key).collect(),
+            );
+            for c in &inside {
+                // the one that may go: a candidate on the edge of the crate's window whose carrier peaks past it,
+                // where the dedupe's 40 ms keeps the peak, which scores no lower
+                let gave_way = || {
+                    lag(c).abs() == edge
+                        && wider.iter().any(|w| {
+                            (w.freq_hz - c.freq_hz).abs() < 4.0
+                                && lag(w) == lag(c) + lag(c).signum()
+                                && w.score >= c.score
+                        })
+                };
+                assert!(
+                    keys_wide.contains(&key(c)) || gave_way(),
+                    "{what}: {c:?} is no longer as it was"
+                );
+            }
+            for w in wider.iter().filter(|w| !keys_in.contains(&key(w))) {
+                assert!(
+                    lag(w).abs() > edge,
+                    "{what}: {w:?} added inside the crate's window"
+                );
+            }
         }
     }
 

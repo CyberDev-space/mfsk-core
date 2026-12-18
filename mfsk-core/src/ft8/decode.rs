@@ -203,6 +203,9 @@ fn process_candidate_with_scratch<Pol: MessagePolicy, S: crate::engine::source::
 /// therefore costs no extra DSP, only this box's lifetime.
 struct CandidateTriage {
     refined: SyncCandidate,
+    /// Where the coarse search reported the candidate, s, before the fine refine: what
+    /// [`PassCtx::past_window`] reads.
+    coarse_dt: f32,
     sync_cv: f32,
     /// Costas sync quality, 0..=21. The scheduler's priority key.
     nsync: u32,
@@ -327,6 +330,7 @@ fn triage_candidate<S: crate::engine::source::AudioSample>(
     crate::ft8::decode_block::TRACE_NSYNC_PASS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     Some(CandidateTriage {
         refined,
+        coarse_dt: cand.dt_sec,
         sync_cv,
         nsync,
         cs: cs_raw,
@@ -572,10 +576,12 @@ fn run_candidate_ladder<Pol: MessagePolicy, S: crate::engine::source::AudioSampl
 ) -> Option<DecodeResult> {
     let CandidateTriage {
         refined,
+        coarse_dt,
         sync_cv,
         nsync,
         mut cs,
     } = triage;
+    let pass = pass.past_window(coarse_dt);
     crate::ft8::decode_block::fill_symbol_spectra_to(
         &mut cs,
         audio,

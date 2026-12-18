@@ -773,12 +773,32 @@ by more than 2.0 s. On three hours of 40 m heard by both on one receiver, JTDX l
 decodes at DT +2.5 to +2.8 s and none earlier than -2.0 s; WSJT-X two at +2.5 s and none later,
 and 16 earlier than -2.0 s, down to -2.6 s.
 
-**What is done.** `Ft8Extras::sync_lag`, or `DecodeRequest::<Ft8>::sync_lag`: the window of
-the coarse search of the request's own decoders, `±` the seconds given, in place of the
-crate's; with or without the symbols of a `CQ` (`search_cq`). One window either side rather
-than JTDX's sliding one, so that neither side is lost. The primary channel keeps its `±MLAG`
-whatever the window; the secondary channel and its noise floor see the whole of it. The sniper
-and the block decoders search as WSJT-X.
+**What is done.** `Ft8Extras::sync_lag`, or `DecodeRequest::<Ft8>::sync_lag`: the coarse
+search of the request's own decoders looks `±` the seconds given, with or without the symbols
+of a `CQ` (`search_cq`). One window either side rather than JTDX's sliding one, so that neither
+side is lost. Inside the crate's window the search is the crate's, bit for bit: the primary
+channel keeps its `±MLAG`, the secondary channel and its noise floor the crate's window. A third
+channel beside `sync8.f90`'s two adds a carrier's best lag past that window where it beats the
+carrier's best inside, as a secondary channel over the whole window would take it, but beside
+the secondary channel's candidate and not in its place, and measured against that channel's
+floor. The only candidate that can go is one on the edge of the crate's window whose carrier
+peaks just past it: the dedupe's 40 ms keeps the peak, which scores no lower. A candidate past
+the crate's window is not tried by the light a-priori hypotheses, those tried on every candidate
+of the band: the blind `CQ` (WSJT-X's `iaptype` 1) and MyCall alone (`iaptype` 2;
+`PassCtx::past_window`). By every other pass, the hypotheses of a QSO tried near its frequency
+and the search for the DX call among them, it is tried as any other. The sniper and the block
+decoders search as WSJT-X.
+
+Two designs were measured before this one. The first version of the switch (`b03b9b74`) let the
+secondary channel and its floor see the whole window. The lags past the crate's window then
+changed what that channel took on a carrier and where its floor stood, and from a window of
+±2.7 s on two signals that WSJT-X's `jt9` decodes in its first pass, 334 Hz at DT -1.7 and
++1.4 s (`websdr_test12` of `ft8_lib`), were found only by a caller's later passes. A third
+channel that took a carrier's best peak past the window wherever it stood, lower than its best
+inside or not, found three messages more than this one but gave five false decodes more than the
+crate's window (61 against 56), three of them from such lower peaks. Without them, the blind
+`CQ` gave 9 real decodes past the window and 2 false ones; inside it, 752 and 19. Told a QSO,
+MyCall alone gave one false decode past the window and no real one.
 
 **What a caller gets.** Measured on off-air recordings of FT8 cut into quarter hours, each
 quarter decoded by a caller that keeps one decoder over its consecutive periods, as for JTDX's
@@ -786,29 +806,34 @@ coarse search above (unique messages, of every pass together):
 
 | Recordings | ±2.5 s | ±3.0 s |
 |---|---|---|
-| 20 m, 362 periods | 17 076 | 17 126 |
-| 15 m, 268 | 3800 | 3808 |
+| 20 m, 362 periods | 17 076 | 17 119 |
+| 15 m, 268 | 3800 | 3810 |
 | 40 m, 38 | 1801 | 1809 |
 | 80 m, 32 | 570 | 571 |
-| 40 m, another day, 68 | 3652 | 3656 |
-| 20 m of another receiver, 38 | 1163 | 1201 |
-| all | 28 062 | 28 171 |
+| 40 m, another day, 68 | 3652 | 3654 |
+| 20 m of another receiver, 38 | 1163 | 1202 |
+| all | 28 062 | 28 165 |
 
-128 messages are new and 19 are no longer found. 89 of the new ones are at DT +2.5 to +2.9 s,
-none earlier than -2.5 s, and they are not weak: -14 dB at the median, 78 of them in the first
-decode of their period, from 28 senders. The other 39, and the 19, are weak decodes (-17 and
--19 dB at the median) the candidates of the wider secondary channel move about; three of the 19
-are a message whose hash a `CQ` lost in the same way had resolved. False decodes, counted by the
-same caller on 2418 versions of the recordings that hold no signal: 56 at ±2.5 s, 55 at ±3.0 s.
+105 messages are new and 2 are no longer found. 80 of the new ones are at DT +2.46 to +2.94 s,
+none earlier than -2.5 s, and they are not weak: -14 dB at the median, 71 of them in the first
+decode of their period, from 26 senders. The other 25 are inside the crate's window (-16 dB at
+the median), all in a period with a new late decode and 23 of them within 50 Hz of one: what a
+late signal hid until it was decoded and taken out of the audio, and the same messages sent
+again later. The 2 no longer found are weak decodes of a caller's later passes (-17 and -18 dB)
+in one period. False decodes, counted by the same caller on 2418 versions of the recordings that
+hold no signal: the same 56 either way. Told a QSO, in three of its states (the caller calls
+`CQ`, replies to a station, sends its roger), the gains are the same: +43 on 20 m, +10 on 15 m,
++39 on the other receiver's 20 m. So are the false decodes, line for line.
 
 **Time.** On the 38 periods of the other receiver's 20 m, the first decode of a period took the
-same caller 0.49 to 0.54 s on average at ±2.5 s and 0.50 to 0.55 s at ±3.0 s, and its slowest
-period 0.60 to 0.69 s either way; the whole decode of a period, 1.25 to 1.47 s and 1.32 to
-1.54 s: the two measured in turn on the same free machine, in four states of a QSO and two
-rounds each.
+same caller 0.49 to 0.54 s on average at ±2.5 s and 0.52 to 0.56 s at ±3.0 s, and its slowest
+period 0.61 to 0.71 s and 0.63 to 0.71 s; the whole decode of a period, 1.26 to 1.47 s and 1.36
+to 1.57 s: the two measured in turn on the same free machine, in four states of a QSO and two
+rounds each. Those periods gain the most messages of all the recordings (+39 on 1163), and the
+outer channel adds candidates to try.
 
 | Switch | What it adds |
 |---|---|
 | `decoder::Ft8Extras::sync_lag` | the coarse search's window, `±` the seconds given, in place of the crate's ±2.5 s. `None` by default |
 | `msg::DecodeRequest::<Ft8>::sync_lag` | the same, for a caller of the request API |
-| `ft8::decode_block::coarse_sync_lag_dt_within` | `coarse_sync_lag_dt` over a window the caller gives |
+| `ft8::decode_block::coarse_sync_lag_dt_within` | `coarse_sync_lag_dt` that looks as far as the caller gives: past the crate's window, by the third channel, where a carrier's best is there |

@@ -2802,6 +2802,12 @@ pub(in crate::ft8) fn process_one_candidate_inner<Pol: MessagePolicy>(
             if !anywhere && !crate::engine::pipeline::ap_hypothesis_allowed(locked_bits, qso) {
                 continue;
             }
+            // [`PassCtx::ladder_light_ap`]: a light hypothesis, one tried across the band (the
+            // blind CQ, MyCall alone), not for a candidate past the crate's window of lag.
+            if !pass.ladder_light_ap && locked_bits < crate::engine::pipeline::HEAVY_AP_LOCKED_BITS
+            {
+                continue;
+            }
             if anywhere && !dx_tones_agree(cs_scratch, &ap_mask_bits, &ap_values) {
                 continue;
             }
